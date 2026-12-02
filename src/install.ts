@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
 	access,
 	chmod,
@@ -13,7 +14,7 @@ import {
 import { delimiter, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { UsageError, type Context } from './context.ts';
-import { parseEnv, renameLegacyKeys, setting, upsertEnv } from './envfile.ts';
+import { parseEnv, removeEnv, renameLegacyKeys, setting, upsertEnv } from './envfile.ts';
 import { CURSOR_DEVICE_ID, DEVICE_ID } from './schema.ts';
 import { pickScheduler } from './scheduler.ts';
 
@@ -147,7 +148,22 @@ async function migrateCache(ctx: Context, plan: CachePlan, log: string[]) {
 	}
 }
 
-type Existing = { deviceId: string; url: string; token: string };
+// Each mode removes the other's keys so a machine in one mode can never act on the other's.
+const SERVER_KEYS = [
+	'BIG_SPENDER_INGEST_URL',
+	'BIG_SPENDER_INGEST_TOKEN',
+	'USAGE_INGEST_URL',
+	'USAGE_INGEST_TOKEN'
+];
+const LOCAL_KEYS = ['BIG_SPENDER_LOCAL_DIR', 'BIG_SPENDER_ACCOUNT_KEY'];
+
+type Existing = {
+	deviceId: string;
+	url: string;
+	token: string;
+	localDir: string;
+	accountKey: string;
+};
 
 /** Settings already on this machine, from the new env file or the one the old collector made. */
 async function existingSettings(ctx: Context): Promise<Existing> {
@@ -158,15 +174,21 @@ async function existingSettings(ctx: Context): Promise<Existing> {
 	return {
 		deviceId: setting(vars, 'DEVICE_ID'),
 		url: setting(vars, 'INGEST_URL'),
-		token: setting(vars, 'INGEST_TOKEN')
+		token: setting(vars, 'INGEST_TOKEN'),
+		localDir: setting(vars, 'LOCAL_DIR'),
+		accountKey: setting(vars, 'ACCOUNT_KEY')
 	};
 }
 
-export const INSTALL_USAGE = `Usage: big-spender install --device <id> [--url <ingest url>] [--rename] [--cursor]
+export const INSTALL_USAGE = `Usage: big-spender install --device <id> [--url <ingest url> | --local] [--rename] [--cursor]
 
 Copies the collector to ~/.local/share/big-spender, schedules it hourly (systemd user timer on
 Linux, launchd agent on macOS) and runs it once. The ingest token comes from the existing env
 file, BIG_SPENDER_INGEST_TOKEN, or a hidden prompt. It is never taken from a flag.
+--local keeps everything on this machine: the collector writes its snapshots to
+~/.local/share/big-spender/data and sends nothing to a server, so there is no URL or token.
+Read them with: big-spender report. A machine that was installed with --local stays local until
+you pass --url. Switching either way replaces the other mode's settings in the env file.
 Re-running is safe. A usage-collector install from before the rename is migrated in place.
 A machine that already has a device id keeps it: --device with a different id needs --rename,
 because the server would count the same history twice, under the old id and the new one.
@@ -180,13 +202,20 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 		options: {
 			device: { type: 'string' },
 			url: { type: 'string' },
+			local: { type: 'boolean' },
 			rename: { type: 'boolean' },
 			cursor: { type: 'boolean' }
 		},
 		strict: true
 	});
 	const { paths } = ctx;
+	if (values.local && values.url !== undefined) {
+		throw new UsageError(
+			'--local keeps usage on this machine, so it cannot be combined with --url'
+		);
+	}
 	const existing = await existingSettings(ctx);
+	const local = values.local ?? (values.url === undefined && existing.localDir !== '');
 
 	const deviceId = values.device ?? ctx.env.BIG_SPENDER_DEVICE_ID ?? existing.deviceId;
 	if (!DEVICE_ID.test(deviceId)) {
@@ -220,11 +249,15 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 		);
 	}
 
-	let url = values.url ?? ctx.env.BIG_SPENDER_INGEST_URL ?? existing.url;
-	let token = ctx.env.BIG_SPENDER_INGEST_TOKEN || existing.token;
-	if (!url) url = await ctx.prompter().ask('Ingest URL (https://…/api/usage/ingest): ');
-	if (!token) token = await ctx.prompter().askHidden('Ingest token: ');
-	if (!url || !token) throw new UsageError('an ingest URL and token are required');
+	let url = '';
+	let token = '';
+	if (!local) {
+		url = values.url ?? ctx.env.BIG_SPENDER_INGEST_URL ?? existing.url;
+		token = ctx.env.BIG_SPENDER_INGEST_TOKEN || existing.token;
+		if (!url) url = await ctx.prompter().ask('Ingest URL (https://…/api/usage/ingest): ');
+		if (!token) token = await ctx.prompter().askHidden('Ingest token: ');
+		if (!url || !token) throw new UsageError('an ingest URL and token are required');
+	}
 	let cursorKey = '';
 	if (values.cursor) {
 		cursorKey = (
@@ -256,15 +289,23 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 		(await readText(paths.envFile)) ??
 		(await readText(join(ctx.templatesDir, 'env.example'))) ??
 		'';
-	await writePrivate(
-		paths.envFile,
-		upsertEnv(base, {
-			BIG_SPENDER_DEVICE_ID: deviceId,
-			BIG_SPENDER_INGEST_URL: url,
-			BIG_SPENDER_INGEST_TOKEN: token,
-			...(cursorKey ? { BIG_SPENDER_CURSOR_API_KEY: cursorKey } : {})
-		})
-	);
+	const cursorSetting: Record<string, string> = cursorKey
+		? { BIG_SPENDER_CURSOR_API_KEY: cursorKey }
+		: {};
+	const envText = local
+		? upsertEnv(removeEnv(base, SERVER_KEYS), {
+				BIG_SPENDER_DEVICE_ID: deviceId,
+				BIG_SPENDER_LOCAL_DIR: paths.localDir,
+				BIG_SPENDER_ACCOUNT_KEY: existing.accountKey || randomBytes(32).toString('hex'),
+				...cursorSetting
+			})
+		: upsertEnv(removeEnv(base, LOCAL_KEYS), {
+				BIG_SPENDER_DEVICE_ID: deviceId,
+				BIG_SPENDER_INGEST_URL: url,
+				BIG_SPENDER_INGEST_TOKEN: token,
+				...cursorSetting
+			});
+	await writePrivate(paths.envFile, envText);
 
 	await mkdir(paths.shareDir, { recursive: true });
 	await copyFile(ctx.collector, paths.collector);
