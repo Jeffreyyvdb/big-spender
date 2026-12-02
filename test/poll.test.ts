@@ -1920,3 +1920,56 @@ test('without an ingest token no usage endpoint is asked and nothing is stored f
 		});
 	});
 });
+
+test('in local mode the account hash is keyed with the account key, not the ingest token', async () => {
+	const id = 'antigravity-account\0someone@example.com';
+	await withSandbox(async (box) => {
+		await writeT3AntigravityLogin(box, agLogin());
+		await withUsageApi(async (api, _seen, url) => {
+			api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.5, NEXT_HOUR)] }] };
+			const local = {
+				BIG_SPENDER_LOCAL_DIR: join(box.home, 'data'),
+				BIG_SPENDER_INGEST_TOKEN: '',
+				BIG_SPENDER_ACCOUNT_KEY: 'account-key'
+			};
+			const res = await collect(box, url, local);
+			assert.equal(res.code, 0, res.stderr);
+			assert.deepEqual(
+				res.snap.limits.map((w: Win) => w.account),
+				[keyedHash('account-key', id)]
+			);
+		});
+	});
+	await withSandbox(async (box) => {
+		await writeT3AntigravityLogin(box, agLogin());
+		await withUsageApi(async (api, _seen, url) => {
+			api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.5, NEXT_HOUR)] }] };
+			const res = await collect(box, url, {
+				BIG_SPENDER_LOCAL_DIR: join(box.home, 'data'),
+				BIG_SPENDER_INGEST_TOKEN: 'ignored-in-local-mode'
+			});
+			assert.equal(res.code, 0, res.stderr);
+			assert.match(res.stderr, /limits not polled: BIG_SPENDER_ACCOUNT_KEY is not set/);
+			assert.deepEqual(res.snap.limits ?? [], []);
+		});
+	});
+});
+
+test('in server mode a leftover account key does not change the account hash', async () => {
+	const id = 'antigravity-account\0someone@example.com';
+	await withSandbox(async (box) => {
+		await writeT3AntigravityLogin(box, agLogin());
+		await withUsageApi(async (api, _seen, url) => {
+			api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.5, NEXT_HOUR)] }] };
+			const res = await collect(box, url, {
+				BIG_SPENDER_INGEST_TOKEN: 'token-one',
+				BIG_SPENDER_ACCOUNT_KEY: 'leftover'
+			});
+			assert.equal(res.code, 0, res.stderr);
+			assert.deepEqual(
+				res.snap.limits.map((w: Win) => w.account),
+				[keyedHash('token-one', id)]
+			);
+		});
+	});
+});

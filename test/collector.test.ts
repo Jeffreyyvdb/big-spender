@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { basename, join } from 'node:path';
 import { createServer } from 'node:http';
@@ -566,6 +566,52 @@ test('a server too old for limits gets the snapshot again without them', async (
 			assert.equal(bodies.length, 2);
 			assert.equal('limits' in bodies[1], false);
 			assert.deepEqual(usageOf(bodies[1] as never), usageOf(bodies[0] as never));
+		} finally {
+			server.closeAllConnections();
+			await new Promise((resolve) => server.close(resolve));
+		}
+	});
+});
+
+test('with BIG_SPENDER_LOCAL_DIR the snapshot is written to the inbox and nothing is sent', async () => {
+	await withSandbox(async ({ env, home }) => {
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
+		const ts = Math.floor(Date.now() / HOUR_MS) * HOUR_MS - HOUR_MS;
+		await writeClaudeMessage(home, ts, [500]);
+		let requests = 0;
+		const server = createServer((req, res) => {
+			requests++;
+			req.resume();
+			req.on('end', () => res.end('{}'));
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		try {
+			const dir = join(home, 'data');
+			const local = {
+				...env,
+				BIG_SPENDER_DEVICE_ID: 'laptop',
+				BIG_SPENDER_LOCAL_DIR: dir,
+				BIG_SPENDER_ACCOUNT_KEY: 'key',
+				BIG_SPENDER_POLL_LIMITS: 'off'
+			};
+			const res = await run(COLLECTOR, [], local);
+			assert.equal(res.code, 0, res.stderr);
+			assert.match(res.stderr, /wrote \d+ rows for "laptop" to /);
+			assert.doesNotMatch(res.stderr, /must be set/);
+
+			const inbox = join(dir, 'inbox', 'laptop');
+			const files = await readdir(inbox);
+			assert.equal(files.length, 1);
+			const snap = usageSnapshotSchema.parse(
+				JSON.parse(gunzipSync(await readFile(join(inbox, files[0]))).toString())
+			);
+			assert.equal(snap.deviceId, 'laptop');
+			assert.equal(files[0], `${snap.generatedAt.slice(0, 10)}.json.gz`);
+			assert.ok(snap.hourly.length > 0);
+
+			assert.equal((await run(COLLECTOR, [], local)).code, 0);
+			assert.deepEqual(await readdir(inbox), files);
+			assert.equal(requests, 0);
 		} finally {
 			server.closeAllConnections();
 			await new Promise((resolve) => server.close(resolve));
