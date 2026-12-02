@@ -1,4 +1,4 @@
-import { CURSOR_DEVICE_ID, usageSnapshotSchema } from '../schema.ts';
+import { parseSnapshot } from '../schema.ts';
 import type { SnapshotStore } from '../store.ts';
 import { authorized } from './auth.ts';
 
@@ -81,30 +81,18 @@ export function createIngest({ store, token, onStored }: IngestOptions) {
 			return Response.json({ error: 'invalid JSON' }, { status: 400 });
 		}
 
-		const parsed = usageSnapshotSchema.safeParse(body);
-		if (!parsed.success) {
-			const issues = parsed.error.issues
-				.slice(0, 5)
-				.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`);
-			return Response.json({ error: 'invalid snapshot', issues }, { status: 422 });
+		const parsed = parseSnapshot(body);
+		if (!parsed.ok) {
+			return Response.json({ error: 'invalid snapshot', issues: parsed.issues }, { status: 422 });
 		}
 
-		// Checked here, not in the schema: a stored file from before the reservation must still load.
-		const snap = parsed.data;
-		if (
-			snap.deviceId === CURSOR_DEVICE_ID &&
-			(snap.pricingSource !== 'cursor' || snap.hourly.some((r) => r.provider !== 'cursor'))
-		) {
-			const issues = [`deviceId: "${CURSOR_DEVICE_ID}" is reserved for Cursor usage`];
-			return Response.json({ error: 'invalid snapshot', issues }, { status: 422 });
-		}
-
+		const snap = parsed.snapshot;
 		const result = await store.save(snap);
 		if (result === 'stored') onStored();
 		return Response.json({
 			ok: true,
-			deviceId: parsed.data.deviceId,
-			rows: parsed.data.hourly.length,
+			deviceId: snap.deviceId,
+			rows: snap.hourly.length,
 			result
 		});
 	};
