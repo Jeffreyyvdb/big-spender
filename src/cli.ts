@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { defaultContext, UsageError, type Context } from './context.ts';
 import { install, INSTALL_USAGE, uninstall, UNINSTALL_USAGE } from './install.ts';
 import { push, PUSH_USAGE } from './push.ts';
+import { report, REPORT_USAGE } from './report.ts';
 import { serve, SERVE_USAGE } from './serve.ts';
 
 type Command = {
@@ -43,6 +44,11 @@ export const commands: Record<string, Command> = {
 		run: push
 	},
 	status,
+	report: {
+		summary: 'Merge local snapshots and write report.html. Sends nothing.',
+		usage: REPORT_USAGE,
+		run: report
+	},
 	serve: {
 		summary: 'Run the server: ingest, JSON API and a plain HTML page.',
 		usage: SERVE_USAGE,
