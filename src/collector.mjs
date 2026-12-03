@@ -868,7 +868,8 @@ function antigravityWindows(bodies, nowMs) {
 			const family = slug(b.bucketId.replace(/[-_](5h|weekly)$/, ''));
 			const window = `${base}_${family}`.slice(0, 40);
 			const resetsAtMs = Date.parse(b.resetTime);
-			if (!family || out.has(window) || !Number.isFinite(resetsAtMs)) continue;
+			// agy reports an unused bucket as reset at 1970-01-01; a reset already past is no reading.
+			if (!family || out.has(window) || !(resetsAtMs > nowMs)) continue;
 			// Protobuf's JSON leaves out a zero, so a bucket without remainingFraction is used up.
 			const remaining = typeof b.remainingFraction === 'number' ? b.remainingFraction : 0;
 			const reading = {

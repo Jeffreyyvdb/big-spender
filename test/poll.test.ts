@@ -1660,6 +1660,8 @@ test(
 				]);
 				assert.deepEqual(seen, []);
 				assert.equal(warnings(res.stderr), 0, res.stderr);
+				assert.match(res.stderr, /polled antigravity usage: [^\n]*seven_day_gemini 60%/);
+				assert.doesNotMatch(res.stderr, /five_hour_gemini/, 'a 1970 reset is not a reading');
 				assert.equal(accountsOf(res.snap, 'antigravity').size, 1);
 				assert.deepEqual(await readdir(tmp), []);
 				await noTrace(box, res);
