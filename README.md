@@ -54,11 +54,14 @@ never writes or refreshes them:
 
 Each token goes only to its own provider (Anthropic, OpenAI or Google), never to your server or
 anywhere else. Of the account ids, only the keyed hash leaves the machine. `BIG_SPENDER_POLL_LIMITS=off`
-turns all of this off: no file above and no keyring entry is read. With no ingest token in the
-environment or the env file (a `--dry-run`, `--summary`, `big-spender status` or `push` on a
-machine not set up yet) there is no key for the hash, so the collector does not poll at all and
-warns; limits from the logs still come through. A `push` given a different token at its prompt
+turns all of this off: no file above and no keyring entry is read. With no key for the hash, the
+collector does not poll at all and warns. The key is the ingest token, or in local mode
+`BIG_SPENDER_ACCOUNT_KEY`, and it is missing in a `--dry-run`, `--summary`, `big-spender status` or
+`push` on a machine not set up yet; limits from the logs still come through. A `push` given a different token at its prompt
 sends the limits without accounts, since the hashes were keyed with the other one.
+
+With `install --local` nothing is sent to a server at all. The snapshots stay in a folder on the
+machine. See [Local only](#local-only) for the few network calls that remain.
 
 Before the first send you can see exactly what would leave the machine with
 `big-spender push <device> --dry-run`.
@@ -126,6 +129,42 @@ you do mean to rename the device, pass `--rename` and delete the old device's fi
 Remove the schedule with `big-spender uninstall`. The env file and the state are kept.
 
 `big-spender status` prints the last 24 hours on this machine and sends nothing.
+
+### Local only
+
+If you only want to see your own usage, skip the server. This installs the collector with no URL
+and no token:
+
+```sh
+npx big-spender install --device laptop --local
+npx big-spender report
+```
+
+The collector then writes each snapshot to `~/.local/share/big-spender/data/inbox/<device>/` instead
+of posting it: one gzipped file per UTC day, rewritten every hour. `big-spender report` merges those
+files into `~/.local/share/big-spender/data/<device>.json`, the same per-device file a server keeps,
+so your history reaches back further than the collector's 90 days. It deletes the merged files
+except the newest of each device, writes `report.html` next to them and prints the cost of the last
+7, 30 and 90 days and of all time. `report --data <dir>` reads another folder.
+
+To browse it as a page, point the server at that folder. Bind it to this machine:
+
+```sh
+npx big-spender serve --host 127.0.0.1 --data ~/.local/share/big-spender/data
+```
+
+It loads the folder when it starts, so restart it after a `report` to see newer numbers. `--local` also writes `BIG_SPENDER_ACCOUNT_KEY` to the env file,
+a random key for the account hashes that go with limit windows. It replaces the ingest token for
+that, and `--local` removes any URL and token from the env file. `install --url ...` switches the
+machine back to a server and removes the local settings.
+
+What still uses the network on a local machine:
+
+- The collector downloads the LiteLLM price list from `raw.githubusercontent.com` once a day. It
+  sends nothing but the request.
+- It asks Anthropic, OpenAI and Google how full your limit windows are, with your own login tokens
+  (see [Polling usage endpoints](#polling-usage-endpoints)). `BIG_SPENDER_POLL_LIMITS=off` stops it.
+- With `--cursor` it calls Cursor's API. Without it, never.
 
 ### Cursor
 

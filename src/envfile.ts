@@ -2,7 +2,13 @@
 
 const LINE = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$/;
 
-export const SETTINGS = ['DEVICE_ID', 'INGEST_URL', 'INGEST_TOKEN'] as const;
+export const SETTINGS = [
+	'DEVICE_ID',
+	'INGEST_URL',
+	'INGEST_TOKEN',
+	'LOCAL_DIR',
+	'ACCOUNT_KEY'
+] as const;
 export type Setting = (typeof SETTINGS)[number];
 
 export function parseEnv(text: string): Record<string, string> {
@@ -45,4 +51,13 @@ export function upsertEnv(text: string, values: Record<string, string>): string 
 		else lines[at] = `${key}=${value}`;
 	}
 	return `${lines.join('\n')}\n`;
+}
+
+/** Drops every line that sets one of these keys, leaving all other lines as they are. */
+export function removeEnv(text: string, keys: string[]): string {
+	const lines = text.split('\n').filter((l) => {
+		const key = LINE.exec(l)?.[1];
+		return key === undefined || !keys.includes(key);
+	});
+	return lines.join('\n');
 }

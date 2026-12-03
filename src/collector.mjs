@@ -5,13 +5,16 @@
 // token and cost aggregates (LiteLLM API prices), and POSTs one full snapshot
 // to your big-spender server's ingest endpoint. Only numbers, model names, timestamps and the
 // device id leave the machine: no paths, prompts, session ids or branches.
+// With BIG_SPENDER_LOCAL_DIR set it posts nothing: it writes each snapshot to
+// <dir>/inbox/<device id>/<YYYY-MM-DD>.json.gz for `big-spender report` to merge.
 // With BIG_SPENDER_CURSOR_API_KEY set it also reads the Cursor account's usage from Cursor's API
-// and POSTs it as a second snapshot under the device id "cursor".
+// and delivers it as a second snapshot under the device id "cursor".
 //
 // Zero dependencies, Node >= 20 (or Bun). `big-spender install` copies this single file to
 // ~/.local/share/big-spender/collector.mjs and schedules it. See the package README and USAGE below.
 //
-// Env: BIG_SPENDER_DEVICE_ID, BIG_SPENDER_INGEST_URL, BIG_SPENDER_INGEST_TOKEN and optionally
+// Env: BIG_SPENDER_DEVICE_ID and either BIG_SPENDER_INGEST_URL and BIG_SPENDER_INGEST_TOKEN
+// (server mode) or BIG_SPENDER_LOCAL_DIR and BIG_SPENDER_ACCOUNT_KEY (local mode), and optionally
 // BIG_SPENDER_CURSOR_API_KEY and BIG_SPENDER_POLL_LIMITS=off (see templates/env.example).
 // The older USAGE_* names are still read when the new one is unset.
 
@@ -58,7 +61,7 @@ const CURSOR_EARLIEST_MS = Date.parse('2020-01-01T00:00:00Z');
 
 const USAGE = `Usage: node collector.mjs [--dry-run | --summary] [--reset]
 
-  (no flag)    read new log data and POST the snapshot
+  (no flag)    read new log data and POST the snapshot (or write it to BIG_SPENDER_LOCAL_DIR)
   --dry-run    print the snapshot and a 24h summary; sends nothing
   --summary    print only the 24h summary; sends nothing
   --reset      forget local state and rescan everything
@@ -106,6 +109,18 @@ function localOverride(name, defaultUrl) {
 
 // Collectors installed before the rename have USAGE_* in their env file and scheduler units.
 const setting = (name) => process.env[`BIG_SPENDER_${name}`] || process.env[`USAGE_${name}`] || '';
+
+// Where snapshots go. Local mode writes files and never touches the network for delivery.
+function resolveDelivery() {
+	const dir = setting('LOCAL_DIR').trim();
+	if (dir) return { kind: 'local', dir: resolve(dir) };
+	return { kind: 'server', url: setting('INGEST_URL'), token: setting('INGEST_TOKEN').trim() };
+}
+
+// Chosen by mode, not a fallback chain: a key left over from local mode must not change the
+// hashes a server-mode device shares with the same account on other machines.
+const accountKeyName = () => (setting('LOCAL_DIR').trim() ? 'ACCOUNT_KEY' : 'INGEST_TOKEN');
+const accountKey = () => setting(accountKeyName()).trim();
 
 // KEY=value lines (optionally quoted). Variables already set in the environment win.
 function loadEnvFile() {
@@ -1018,15 +1033,15 @@ async function pollLimits(state, nowMs) {
 	if (['off', '0', 'false', 'no'].includes(setting('POLL_LIMITS').toLowerCase())) return polled;
 	// Without the key, a reading could only be stored under no account or an unkeyed hash, and
 	// either would later mix with the keyed records in state. So there is no poll.
-	const accountKey = setting('INGEST_TOKEN').trim();
-	if (!accountKey) {
+	const key = accountKey();
+	if (!key) {
 		log(
-			'warning: limits not polled: BIG_SPENDER_INGEST_TOKEN is not set, and it keys the account hash'
+			`warning: limits not polled: BIG_SPENDER_${accountKeyName()} is not set, and it keys the account hash`
 		);
 		return polled;
 	}
 	for (const [provider, poller] of Object.entries(LIMIT_POLLERS)) {
-		const groups = loginsByAccount(provider, poller, accountKey);
+		const groups = loginsByAccount(provider, poller, key);
 		for (const logins of groups) {
 			const { account } = logins[0];
 			const label = groups.length > 1 && account ? ` (account ${account.slice(0, 6)})` : '';
@@ -2579,10 +2594,9 @@ const agLogDirs = (dirs) =>
 		realPath(basename(dir) === 'conversations' ? join(dirname(dir), 'log') : join(dir, 'log'))
 	);
 
-// The hashed account of the login beside a log folder, if there is one and an ingest token to key
-// the hash with.
+// The hashed account of the login beside a log folder, if there is one and a key to hash it with.
 function agLogAccount(logPath) {
-	const key = setting('INGEST_TOKEN').trim();
+	const key = accountKey();
 	if (!key) return undefined;
 	try {
 		const { account } = antigravityLogin(
@@ -3720,8 +3734,7 @@ async function post(snapshot) {
 }
 
 async function postOnce(snapshot) {
-	const url = setting('INGEST_URL');
-	const token = setting('INGEST_TOKEN').trim();
+	const { url, token } = delivery;
 	if (!url || !token) {
 		throw new Error('BIG_SPENDER_INGEST_URL and BIG_SPENDER_INGEST_TOKEN must be set');
 	}
@@ -3763,10 +3776,28 @@ async function postOnce(snapshot) {
 	throw lastErr;
 }
 
+// One file per device per UTC day, rewritten each run, so a day costs one small file. Renamed
+// into place because `big-spender report` may be reading the folder.
+async function writeInbox(snapshot) {
+	const dir = join(delivery.dir, 'inbox', snapshot.deviceId);
+	const file = join(dir, `${snapshot.generatedAt.slice(0, 10)}.json.gz`);
+	await mkdir(dir, { recursive: true });
+	const tmp = `${file}.${process.pid}.tmp`;
+	await writeFile(tmp, gzipSync(JSON.stringify(snapshot)));
+	await rename(tmp, file);
+	log(`wrote ${snapshot.hourly.length} rows for "${snapshot.deviceId}" to ${file}`);
+	return 'stored';
+}
+
+const deliver = (snapshot) => (delivery.kind === 'local' ? writeInbox(snapshot) : post(snapshot));
+
 // ---------------------------------------------------------------------------
+
+let delivery;
 
 async function main() {
 	loadEnvFile();
+	delivery = resolveDelivery();
 	const deviceId = setting('DEVICE_ID');
 	if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(deviceId)) {
 		if (!(DRY_RUN || SUMMARY_ONLY)) {
@@ -3822,7 +3853,9 @@ async function main() {
 
 		// A Cursor failure is held until this device's snapshot is posted, so it never blocks it.
 		const cursorKey = (process.env.BIG_SPENDER_CURSOR_API_KEY ?? '').trim();
-		const backfillId = shortHash(`${setting('INGEST_URL')}\n${cursorKey}`);
+		const backfillId = shortHash(
+			`${delivery.kind === 'local' ? delivery.dir : delivery.url}\n${cursorKey}`
+		);
 		const backfill = !(state.cursorBackfills ?? []).includes(backfillId);
 		let cursor = null;
 		let cursorError = null;
@@ -3844,10 +3877,10 @@ async function main() {
 			if (cursorError) throw cursorError;
 			return;
 		}
-		await post(device.snapshot);
+		await deliver(device.snapshot);
 		if (cursorError) throw cursorError;
 		if (cursor) {
-			const result = await post(cursor.snapshot);
+			const result = await deliver(cursor.snapshot);
 			if (backfill && result === 'stored') {
 				(state.cursorBackfills ??= []).push(backfillId);
 				await saveState(state);

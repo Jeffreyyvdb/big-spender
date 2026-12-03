@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { access, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { main } from '../src/cli.ts';
-import { parseEnv, renameLegacyKeys, upsertEnv } from '../src/envfile.ts';
+import { parseEnv, removeEnv, renameLegacyKeys, upsertEnv } from '../src/envfile.ts';
 import type { Ctl } from '../src/scheduler.ts';
 import { harness, tree, withSandbox, type Sandbox } from './helpers.ts';
 
@@ -481,4 +481,81 @@ IOSchedulingClass=idle
 `
 		);
 	});
+});
+
+test('install --local writes no URL or token, never prompts and keeps its account key on a rerun', async () => {
+	await withSandbox(async (box) => {
+		const { ctx, err, asked } = harness(box);
+		assert.equal(await main(['install', '--device', 'laptop', '--local'], ctx), 0, err.join('\n'));
+		assert.deepEqual(asked, []);
+
+		const file = join(box.env.XDG_CONFIG_HOME, 'big-spender', 'env');
+		const vars = parseEnv(await readFile(file, 'utf8'));
+		assert.equal(vars.BIG_SPENDER_DEVICE_ID, 'laptop');
+		assert.equal(
+			vars.BIG_SPENDER_LOCAL_DIR,
+			join(box.home, '.local', 'share', 'big-spender', 'data')
+		);
+		assert.match(vars.BIG_SPENDER_ACCOUNT_KEY, /^[0-9a-f]{64}$/);
+		assert.equal('BIG_SPENDER_INGEST_URL' in vars, false);
+		assert.equal('BIG_SPENDER_INGEST_TOKEN' in vars, false);
+		assert.equal((await stat(file)).mode & 0o777, 0o600);
+
+		const first = await readFile(file, 'utf8');
+		const again = harness(box);
+		assert.equal(await main(['install', '--device', 'laptop'], again.ctx), 0, again.err.join('\n'));
+		assert.deepEqual(again.asked, []);
+		assert.equal(
+			await readFile(file, 'utf8'),
+			first,
+			'a plain rerun stays local and changes nothing'
+		);
+	});
+});
+
+test('install --local on a machine that posted to a server drops the URL and token and keeps other lines', async () => {
+	await withSandbox(async (box) => {
+		await writeLegacy(box);
+		const { ctx, err } = harness(box);
+		assert.equal(await main(['install', '--device', 'laptop', '--local'], ctx), 0, err.join('\n'));
+		const text = await readFile(join(box.env.XDG_CONFIG_HOME, 'big-spender', 'env'), 'utf8');
+		assert.doesNotMatch(text, /INGEST|s3cret/);
+		assert.match(text, /OTHER_SETTING=keep me/);
+		assert.match(text, /BIG_SPENDER_LOCAL_DIR=/);
+	});
+});
+
+test('install --url after --local goes back to the server and removes the local settings', async () => {
+	await withSandbox(async (box) => {
+		const local = harness(box);
+		assert.equal(await main(['install', '--device', 'laptop', '--local'], local.ctx), 0);
+
+		const server = harness(box, { env: { BIG_SPENDER_INGEST_TOKEN: 'tok' } });
+		assert.equal(
+			await main(['install', '--device', 'laptop', '--url', URL_], server.ctx),
+			0,
+			server.err.join('\n')
+		);
+		const vars = parseEnv(
+			await readFile(join(box.env.XDG_CONFIG_HOME, 'big-spender', 'env'), 'utf8')
+		);
+		assert.equal(vars.BIG_SPENDER_INGEST_URL, URL_);
+		assert.equal(vars.BIG_SPENDER_INGEST_TOKEN, 'tok');
+		assert.equal('BIG_SPENDER_LOCAL_DIR' in vars, false);
+		assert.equal('BIG_SPENDER_ACCOUNT_KEY' in vars, false);
+	});
+});
+
+test('--local with --url is a usage error and changes nothing', async () => {
+	await withSandbox(async (box) => {
+		const { ctx, err } = harness(box);
+		assert.equal(await main(['install', '--device', 'laptop', '--local', '--url', URL_], ctx), 2);
+		assert.match(err.join('\n'), /--local .* --url/);
+		assert.equal(await exists(join(box.env.XDG_CONFIG_HOME, 'big-spender')), false);
+	});
+});
+
+test('env helpers: removeEnv drops every line that sets a key and keeps the rest', () => {
+	const text = '# note\nA=1\nexport B=2\nC=3\nA=4\n';
+	assert.equal(removeEnv(text, ['A', 'B']), '# note\nC=3\n');
 });

@@ -12,6 +12,8 @@ export type Paths = {
 	cacheDir: string;
 	lock: string;
 	shareDir: string;
+	/** Where `install --local` collects snapshots and `report` keeps its history. */
+	localDir: string;
 	collector: string;
 	systemdDir: string;
 	launchAgentsDir: string;
@@ -36,6 +38,7 @@ export function resolvePaths(env: NodeJS.ProcessEnv = process.env, home = homedi
 		cacheDir: join(cache, 'big-spender'),
 		lock: join(cache, 'big-spender', 'run.lock'),
 		shareDir,
+		localDir: join(shareDir, 'data'),
 		collector: join(shareDir, 'collector.mjs'),
 		systemdDir: join(config, 'systemd', 'user'),
 		launchAgentsDir: join(home, 'Library', 'LaunchAgents'),

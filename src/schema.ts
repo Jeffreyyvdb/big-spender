@@ -110,6 +110,29 @@ export const usageSnapshotSchema = z.strictObject({
 	limits: z.array(limitWindowSchema).max(MAX_LIMIT_WINDOWS).optional()
 });
 
+export type ParsedSnapshot =
+	{ ok: true; snapshot: UsageSnapshot } | { ok: false; issues: string[] };
+
+/** The schema plus the reservation of the device id "cursor", which the schema cannot hold. */
+export function parseSnapshot(value: unknown): ParsedSnapshot {
+	const parsed = usageSnapshotSchema.safeParse(value);
+	if (!parsed.success) {
+		const issues = parsed.error.issues
+			.slice(0, 5)
+			.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`);
+		return { ok: false, issues };
+	}
+	// Checked here, not in the schema: a stored file from before the reservation must still load.
+	const snap = parsed.data;
+	if (
+		snap.deviceId === CURSOR_DEVICE_ID &&
+		(snap.pricingSource !== 'cursor' || snap.hourly.some((r) => r.provider !== 'cursor'))
+	) {
+		return { ok: false, issues: [`deviceId: "${CURSOR_DEVICE_ID}" is reserved for Cursor usage`] };
+	}
+	return { ok: true, snapshot: snap };
+}
+
 export type LimitWindow = z.infer<typeof limitWindowSchema>;
 export type UsageRow = z.infer<typeof usageRowSchema>;
 export type UsageSnapshot = z.infer<typeof usageSnapshotSchema>;
