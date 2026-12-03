@@ -56,19 +56,28 @@ const validClaude = (extra: Record<string, unknown> = {}) => ({
 
 const INGEST_TOKEN = 'ingest-token-for-tests';
 
-async function collect(box: Sandbox, url: string, extra: Record<string, string> = {}) {
+async function collect(
+	box: Sandbox,
+	url: string,
+	extra: Record<string, string> = {},
+	cwd?: string
+) {
 	await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
-	const res = await run(COLLECTOR, ['--dry-run'], {
-		...box.env,
-		BIG_SPENDER_DEVICE_ID: 'laptop',
-		BIG_SPENDER_INGEST_TOKEN: INGEST_TOKEN,
-		BIG_SPENDER_AGY: 'off',
-		BIG_SPENDER_CLAUDE_USAGE_URL: `${url}/claude`,
-		BIG_SPENDER_CODEX_USAGE_URL: `${url}/codex`,
-		BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${url}/agDaily`,
-		BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${url}/agProd`,
-		...extra
-	});
+	const res = await run(
+		COLLECTOR,
+		['--dry-run'],
+		{
+			...box.env,
+			BIG_SPENDER_DEVICE_ID: 'laptop',
+			BIG_SPENDER_INGEST_TOKEN: INGEST_TOKEN,
+			BIG_SPENDER_CLAUDE_USAGE_URL: `${url}/claude`,
+			BIG_SPENDER_CODEX_USAGE_URL: `${url}/codex`,
+			BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${url}/agDaily`,
+			BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${url}/agProd`,
+			...extra
+		},
+		cwd
+	);
 	return { ...res, snap: res.code === 0 ? JSON.parse(res.stdout) : null };
 }
 
@@ -1599,7 +1608,10 @@ const agyUsageBody = () => ({
 });
 
 /** A fake `agy` in the sandbox: it writes the log where --log-file says and prints `stdout`. */
-async function writeFakeAgy(box: Sandbox, opts: { stdout?: unknown; fail?: boolean } = {}) {
+async function writeFakeAgy(
+	box: Sandbox,
+	opts: { stdout?: unknown; fail?: boolean; exit?: number; noEmail?: boolean } = {}
+) {
 	const bin = join(box.home, 'bin');
 	await mkdir(bin, { recursive: true });
 	const body = join(box.home, 'agy-body.json');
@@ -1609,9 +1621,10 @@ async function writeFakeAgy(box: Sandbox, opts: { stdout?: unknown; fail?: boole
 		'#!/bin/sh',
 		`touch '${marker}'`,
 		'[ "$1" = "--log-file" ] || exit 2',
-		`echo '${AGY_LOG_LINE}' > "$2"`,
-		`echo 'OAuth: authenticated successfully as Someone@Example.com' >> "$2"`,
-		opts.fail ? 'echo "boom Someone@Example.com" >&2; exit 1' : `exec cat '${body}'`,
+		opts.noEmail ? 'echo "OAuth: signed in" > "$2"' : `echo '${AGY_LOG_LINE}' > "$2"`,
+		opts.noEmail ? '' : `echo 'OAuth: authenticated successfully as Someone@Example.com' >> "$2"`,
+		opts.fail ? 'echo "boom Someone@Example.com" >&2; exit 1' : `cat '${body}'`,
+		`exit ${opts.exit ?? 0}`,
 		''
 	].join('\n');
 	await writeFile(join(bin, 'agy'), script, { mode: 0o755 });
@@ -1739,6 +1752,72 @@ test(
 	}
 );
 
+test(
+	'a relative BIG_SPENDER_AGY is resolved against the working directory',
+	{ skip: process.platform === 'win32' },
+	async () => {
+		await withSandbox(async (box) => {
+			const agy = await writeFakeAgy(box);
+			await withUsageApi(async (_api, seen, url) => {
+				const res = await collect(box, url, { BIG_SPENDER_AGY: 'bin/agy' }, box.home);
+				assert.equal(res.code, 0, res.stderr);
+				assert.equal(await agy.ran(), true);
+				assert.deepEqual(seen, []);
+			});
+		});
+	}
+);
+
+const NO_BUCKETS = { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{}] } } };
+
+for (const [what, opts, warning] of [
+	['names no account', { noEmail: true }, /agy usage did not say which account is signed in/],
+	['exits non-zero', { exit: 1 }, /agy usage failed \(exit 1\)/],
+	['has no buckets', { stdout: NO_BUCKETS }, /agy usage gave no quota/]
+] as const) {
+	test(
+		`agy output that ${what} is not used and the token login is polled`,
+		{ skip: process.platform === 'win32' },
+		async () => {
+			await withSandbox(async (box) => {
+				const agy = await writeFakeAgy(box, opts);
+				await writeT3AntigravityLogin(box, agLogin());
+				await withUsageApi(async (api, seen, url) => {
+					api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.8, NEXT_HOUR)] }] };
+					const res = await collect(box, url, {
+						BIG_SPENDER_AGY: '',
+						PATH: `${agy.bin}:/usr/bin:/bin`
+					});
+					assert.equal(res.code, 0, res.stderr);
+					assert.equal(await agy.ran(), true);
+					assert.ok(seen.length > 0);
+					assert.deepEqual(windows(res.snap, 'antigravity'), [
+						['five_hour_3p', iso(NEXT_HOUR), 20, false]
+					]);
+					assert.match(res.stderr, warning);
+				});
+			});
+		}
+	);
+}
+
+test('an Antigravity window that ended seconds ago still records its peak', async () => {
+	await withSandbox(async (box) => {
+		await writeT3AntigravityLogin(box, agLogin());
+		await withUsageApi(async (api, _seen, url) => {
+			api.agDaily.body = {
+				groups: [{ buckets: [agBucket('3p-5h', '5h', 0.8, Date.now() - 2_000)] }]
+			};
+			const res = await collect(box, url);
+			assert.equal(res.code, 0, res.stderr);
+			assert.deepEqual(
+				windows(res.snap, 'antigravity').map(([window, , percent]) => [window, percent]),
+				[['five_hour_3p', 20]]
+			);
+		});
+	});
+});
+
 test('a server too old for accounts gets the limits again without them', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
@@ -1769,7 +1848,6 @@ test('a server too old for accounts gets the limits again without them', async (
 					BIG_SPENDER_DEVICE_ID: 'laptop',
 					BIG_SPENDER_INGEST_URL: `http://127.0.0.1:${(ingest.address() as AddressInfo).port}/`,
 					BIG_SPENDER_INGEST_TOKEN: 'tok',
-					BIG_SPENDER_AGY: 'off',
 					BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${url}/agDaily`,
 					BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${url}/agProd`
 				});

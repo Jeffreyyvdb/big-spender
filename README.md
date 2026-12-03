@@ -403,8 +403,9 @@ two places is not asked twice and a second account is not missed. The collector 
 files read-only, never refreshes them and sends each token only to its provider. An expired token
 is skipped with one warning until the agent runs again. Antigravity's lasts an hour, so without
 `agy` it is polled only in hours you use Antigravity; with `agy`, which renews its own login, every
-run reads it, and the token files and keyring are the fallback when `agy` fails. A missing file
-means no poll, without a warning.
+run reads it. The token files and keyring are polled for every account `agy` did not read: another
+account, or the CLI's own when `agy` fails or does not name its account. A missing file means no
+poll, without a warning.
 
 Each reading is a peak for the same window record the logs feed. Windows are named `five_hour` and
 `seven_day`, plus one `seven_day_<model>` per model-specific weekly (`seven_day_fable`,

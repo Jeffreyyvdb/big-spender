@@ -776,11 +776,12 @@ const isExecutable = (path) => {
 function agyBinary() {
 	const configured = setting('AGY');
 	if (OFF_WORDS.includes(configured.toLowerCase())) return undefined;
-	if (configured) return configured;
+	// Resolved here because agy runs in a temp dir.
+	if (configured) return resolve(configured);
 	const onPath = (process.env.PATH ?? '')
 		.split(delimiter)
 		.filter(Boolean)
-		.map((dir) => join(dir, 'agy'));
+		.map((dir) => resolve(dir, 'agy'));
 	return [
 		...onPath,
 		join(HOME, '.local/bin/agy'),
@@ -800,9 +801,18 @@ function agyLogin(binary) {
 		const res = spawnSync(binary, ['--log-file', logFile, 'usage', '--json'], {
 			cwd: dir,
 			encoding: 'utf8',
-			timeout: 60_000,
+			timeout: 30_000,
+			// spawnSync waits for the child to exit, and SIGTERM can be caught.
+			killSignal: 'SIGKILL',
 			stdio: ['ignore', 'pipe', 'ignore']
 		});
+		if (res.status !== 0) {
+			throw new Error(
+				res.error || res.signal
+					? 'agy usage did not finish in time'
+					: `agy usage failed (exit ${res.status})`
+			);
+		}
 		let groups;
 		try {
 			const body = JSON.parse(res.stdout);
@@ -810,13 +820,10 @@ function agyLogin(binary) {
 		} catch {
 			/* not JSON */
 		}
-		if (!Array.isArray(groups)) {
-			throw new Error(
-				res.status === 0
-					? 'agy usage gave no quota'
-					: `agy usage failed (exit ${res.status ?? 'none'})`
-			);
-		}
+		const buckets = Array.isArray(groups)
+			? groups.flatMap((g) => (Array.isArray(g?.buckets) ? g.buckets : []))
+			: [];
+		if (!buckets.length) throw new Error('agy usage gave no quota');
 		let log = '';
 		try {
 			log = readFileSync(logFile, 'utf8');
@@ -825,19 +832,18 @@ function agyLogin(binary) {
 		}
 		const email = (/applyAuthResult: email=(\S+?),/.exec(log) ??
 			/authenticated successfully as (\S+)/.exec(log))?.[1];
-		const buckets = groups
-			.flatMap((g) => (Array.isArray(g?.buckets) ? g.buckets : []))
-			.map((b) => ({
-				bucketId: b?.id,
-				window: b?.window,
-				disabled: b?.disabled,
-				remainingFraction: b?.remaining_fraction,
-				resetTime: b?.reset_time
-			}));
-		return {
-			account: email?.trim().toLowerCase() || undefined,
-			read: (nowMs) => antigravityWindows([{ buckets }], nowMs)
-		};
+		// Without an account its reading could be merged into another account's record of the same
+		// window and reset, so the token logins are polled instead.
+		const account = email?.trim().toLowerCase();
+		if (!account) throw new Error('agy usage did not say which account is signed in');
+		const apiBuckets = buckets.map((b) => ({
+			bucketId: b?.id,
+			window: b?.window,
+			disabled: b?.disabled,
+			remainingFraction: b?.remaining_fraction,
+			resetTime: b?.reset_time
+		}));
+		return { account, read: (nowMs) => antigravityWindows([{ buckets: apiBuckets }], nowMs) };
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -868,8 +874,8 @@ function antigravityWindows(bodies, nowMs) {
 			const family = slug(b.bucketId.replace(/[-_](5h|weekly)$/, ''));
 			const window = `${base}_${family}`.slice(0, 40);
 			const resetsAtMs = Date.parse(b.resetTime);
-			// agy reports an unused bucket as reset at 1970-01-01; a reset already past is no reading.
-			if (!family || out.has(window) || !(resetsAtMs > nowMs)) continue;
+			// agy reports an unused bucket as reset at 1970-01-01.
+			if (!family || out.has(window) || !(resetsAtMs > 0)) continue;
 			// Protobuf's JSON leaves out a zero, so a bucket without remainingFraction is used up.
 			const remaining = typeof b.remainingFraction === 'number' ? b.remainingFraction : 0;
 			const reading = {
