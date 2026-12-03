@@ -41,7 +41,8 @@ the hash never equals another tool's plain hash of the same id. It is stored, ne
 `/api/usage/limits` names no device and no account, and publishes per UTC day only.
 
 To poll those windows, the collector reads other tools' login files. It opens them read-only and
-never writes or refreshes them:
+never writes or refreshes them. The one exception is the Antigravity CLI (`agy`): when it is installed,
+the collector runs `agy usage --json`, which uses and may refresh the CLI's own login:
 
 | Read from                                                                                                        | What it uses                                                                                                                          |
 | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -51,10 +52,12 @@ never writes or refreshes them:
 | T3 Code's `settings.json` in `userdata` and `dev` under `~/.t3` and `$T3CODE_HOME`                               | the home or shadow home of each Claude and Codex provider instance                                                                    |
 | `antigravity-oauth-token` in the Antigravity data dirs and in each T3 Code profile under `providers/antigravity` | the Google access token, its expiry, and the login's email (`id_token_email`) for the account hash                                    |
 | On Linux, also the keyring entry with service `gemini` and user `antigravity`, through `secret-tool`             | the same Antigravity login                                                                                                            |
+| The `agy` binary, run as `agy usage --json`                                                                      | Antigravity's quota windows, and from the CLI's log the signed-in email, for the account hash only                                    |
 
 Each token goes only to its own provider (Anthropic, OpenAI or Google), never to your server or
 anywhere else. Of the account ids, only the keyed hash leaves the machine. `BIG_SPENDER_POLL_LIMITS=off`
-turns all of this off: no file above and no keyring entry is read. With no key for the hash, the
+turns all of this off: no file above is read and no keyring entry is read or `agy` run.
+`BIG_SPENDER_AGY` names the `agy` binary, or `off` stops only that. With no key for the hash, the
 collector does not poll at all and warns. The key is the ingest token, or in local mode
 `BIG_SPENDER_ACCOUNT_KEY`, and it is missing in a `--dry-run`, `--summary`, `big-spender status` or
 `push` on a machine not set up yet; limits from the logs still come through. A `push` given a different token at its prompt
@@ -387,19 +390,21 @@ Logs only show a limit when a request is refused, which hides how much of a wind
 unused. So each run also asks Anthropic, OpenAI and Google how full your windows are right now, the
 same numbers `/usage` in Claude Code and Codex shows. A failed poll never fails the run.
 
-| Agent       | Endpoint                                                              | Logins read                                                                                                                                                                       |
-| ----------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code | `api.anthropic.com`                                                   | `.credentials.json` in `~/.claude`, `$CLAUDE_CONFIG_DIR` and every T3 Code Claude instance's home; the account comes from `.claude.json` beside it                                |
-| Codex       | `chatgpt.com`                                                         | `auth.json` in `~/.codex`, `$CODEX_HOME` and every T3 Code Codex instance's home and shadow home                                                                                  |
-| Antigravity | `cloudcode-pa.googleapis.com` and `daily-cloudcode-pa.googleapis.com` | `antigravity-oauth-token` in the Antigravity data dirs and every T3 Code Antigravity profile, and on Linux the system keyring (`secret-tool`), where the Antigravity CLI keeps it |
+| Agent       | Endpoint                                                                                       | Logins read                                                                                                                                                                                                                                                                          |
+| ----------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Claude Code | `api.anthropic.com`                                                                            | `.credentials.json` in `~/.claude`, `$CLAUDE_CONFIG_DIR` and every T3 Code Claude instance's home; the account comes from `.claude.json` beside it                                                                                                                                   |
+| Codex       | `chatgpt.com`                                                                                  | `auth.json` in `~/.codex`, `$CODEX_HOME` and every T3 Code Codex instance's home and shadow home                                                                                                                                                                                     |
+| Antigravity | `agy usage --json`, else `cloudcode-pa.googleapis.com` and `daily-cloudcode-pa.googleapis.com` | `agy` when installed (found on `PATH`, then in `~/.local/bin` and the usual mise and Homebrew dirs); otherwise `antigravity-oauth-token` in the Antigravity data dirs and every T3 Code Antigravity profile, and on Linux the system keyring (`secret-tool`), where the CLI keeps it |
 
 T3 Code's homes are read from its `settings.json` (`~/.t3/userdata`, or `$T3CODE_HOME`): an
 instance's home settings and any `CLAUDE_CONFIG_DIR` or `CODEX_HOME` variable it sets. Each
 account is polled once, through the first of its logins with a live token, so the same account in
 two places is not asked twice and a second account is not missed. The collector opens the login
 files read-only, never refreshes them and sends each token only to its provider. An expired token
-is skipped with one warning until the agent runs again; Antigravity's lasts an hour, so it is polled
-only in hours you use Antigravity. A missing file means no poll, without a warning.
+is skipped with one warning until the agent runs again. Antigravity's lasts an hour, so without
+`agy` it is polled only in hours you use Antigravity; with `agy`, which renews its own login, every
+run reads it, and the token files and keyring are the fallback when `agy` fails. A missing file
+means no poll, without a warning.
 
 Each reading is a peak for the same window record the logs feed. Windows are named `five_hour` and
 `seven_day`, plus one `seven_day_<model>` per model-specific weekly (`seven_day_fable`,

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
-import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -62,6 +62,7 @@ async function collect(box: Sandbox, url: string, extra: Record<string, string> 
 		...box.env,
 		BIG_SPENDER_DEVICE_ID: 'laptop',
 		BIG_SPENDER_INGEST_TOKEN: INGEST_TOKEN,
+		BIG_SPENDER_AGY: 'off',
 		BIG_SPENDER_CLAUDE_USAGE_URL: `${url}/claude`,
 		BIG_SPENDER_CODEX_USAGE_URL: `${url}/codex`,
 		BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${url}/agDaily`,
@@ -1562,6 +1563,180 @@ test(
 	}
 );
 
+const AGY_EMAIL = 'someone@example.com';
+const AGY_LOG_LINE = 'applyAuthResult: email=Someone@Example.com, authMethod=consumer';
+
+const agyBucket = (id: string, window: string, remaining: number, reset?: string) => ({
+	id,
+	window,
+	remaining_fraction: remaining,
+	...(reset === undefined ? {} : { reset_time: reset })
+});
+
+const agyUsageBody = () => ({
+	status: 'SUCCESS',
+	command: {
+		name: 'usage',
+		data: {
+			groups: [
+				{
+					name: 'Gemini',
+					buckets: [
+						agyBucket('gemini-weekly', 'weekly', 0.4, iso(NEXT_HOUR + 48 * HOUR)),
+						agyBucket('gemini-5h', '5h', 1, '1970-01-01T00:00:00Z')
+					]
+				},
+				{
+					name: 'Third party',
+					buckets: [
+						{ id: '3p-weekly', window: 'weekly', remaining_fraction: 1, disabled: true },
+						agyBucket('3p-5h', '5h', 0.9, iso(NEXT_HOUR + 3 * HOUR))
+					]
+				}
+			]
+		}
+	}
+});
+
+/** A fake `agy` in the sandbox: it writes the log where --log-file says and prints `stdout`. */
+async function writeFakeAgy(box: Sandbox, opts: { stdout?: unknown; fail?: boolean } = {}) {
+	const bin = join(box.home, 'bin');
+	await mkdir(bin, { recursive: true });
+	const body = join(box.home, 'agy-body.json');
+	await writeFile(body, JSON.stringify(opts.stdout ?? agyUsageBody()));
+	const marker = join(box.home, 'agy-ran');
+	const script = [
+		'#!/bin/sh',
+		`touch '${marker}'`,
+		'[ "$1" = "--log-file" ] || exit 2',
+		`echo '${AGY_LOG_LINE}' > "$2"`,
+		`echo 'OAuth: authenticated successfully as Someone@Example.com' >> "$2"`,
+		opts.fail ? 'echo "boom Someone@Example.com" >&2; exit 1' : `exec cat '${body}'`,
+		''
+	].join('\n');
+	await writeFile(join(bin, 'agy'), script, { mode: 0o755 });
+	return {
+		bin,
+		marker,
+		ran: () =>
+			readFile(marker).then(
+				() => true,
+				() => false
+			)
+	};
+}
+
+const noTrace = async (box: Sandbox, res: { stdout: string; stderr: string }) => {
+	const state = await readFile(join(box.env.XDG_CACHE_HOME, 'big-spender', 'state.json'), 'utf8');
+	for (const secret of [AGY_EMAIL, AGY_LOG_LINE, 'authenticated successfully']) {
+		assert.ok(
+			![res.stdout, res.stderr, state].some((text) =>
+				text.toLowerCase().includes(secret.toLowerCase())
+			),
+			secret
+		);
+	}
+};
+
+test(
+	'agy usage is read before the token files, which an expired login does not stop',
+	{ skip: process.platform === 'win32' },
+	async () => {
+		await withSandbox(async (box) => {
+			const agy = await writeFakeAgy(box);
+			await writeT3AntigravityLogin(box, agLogin({ expiry: iso(Date.now() - HOUR) }));
+			const tmp = join(box.home, 'tmp');
+			await mkdir(tmp);
+			await withUsageApi(async (_api, seen, url) => {
+				const res = await collect(box, url, {
+					BIG_SPENDER_AGY: '',
+					PATH: `${agy.bin}:/usr/bin:/bin`,
+					TMPDIR: tmp
+				});
+				assert.equal(res.code, 0, res.stderr);
+				assert.deepEqual(windows(res.snap, 'antigravity'), [
+					['five_hour_3p', iso(NEXT_HOUR + 3 * HOUR), 10, false],
+					['seven_day_gemini', iso(NEXT_HOUR + 48 * HOUR), 60, false]
+				]);
+				assert.deepEqual(seen, []);
+				assert.equal(warnings(res.stderr), 0, res.stderr);
+				assert.equal(accountsOf(res.snap, 'antigravity').size, 1);
+				assert.deepEqual(await readdir(tmp), []);
+				await noTrace(box, res);
+			});
+		});
+	}
+);
+
+test(
+	'when agy fails, the token login is polled and the failure is warned about',
+	{ skip: process.platform === 'win32' },
+	async () => {
+		await withSandbox(async (box) => {
+			const agy = await writeFakeAgy(box, { fail: true });
+			await writeT3AntigravityLogin(box, agLogin());
+			await withUsageApi(async (api, seen, url) => {
+				api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.8, NEXT_HOUR)] }] };
+				const res = await collect(box, url, {
+					BIG_SPENDER_AGY: '',
+					PATH: `${agy.bin}:/usr/bin:/bin`
+				});
+				assert.equal(res.code, 0, res.stderr);
+				assert.deepEqual(windows(res.snap, 'antigravity'), [
+					['five_hour_3p', iso(NEXT_HOUR), 20, false]
+				]);
+				assert.ok(seen.length > 0);
+				assert.match(
+					res.stderr,
+					/warning: antigravity usage not polled: agy usage failed \(exit 1\)/
+				);
+				await noTrace(box, res);
+			});
+		});
+	}
+);
+
+test(
+	'BIG_SPENDER_AGY=off leaves agy alone and polls over HTTP',
+	{ skip: process.platform === 'win32' },
+	async () => {
+		await withSandbox(async (box) => {
+			const agy = await writeFakeAgy(box);
+			await writeT3AntigravityLogin(box, agLogin());
+			await withUsageApi(async (api, seen, url) => {
+				api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.5, NEXT_HOUR)] }] };
+				const res = await collect(box, url, {
+					BIG_SPENDER_AGY: 'off',
+					PATH: `${agy.bin}:/usr/bin:/bin`
+				});
+				assert.equal(res.code, 0, res.stderr);
+				assert.equal(await agy.ran(), false);
+				assert.ok(seen.length > 0);
+				assert.deepEqual(windows(res.snap, 'antigravity'), [
+					['five_hour_3p', iso(NEXT_HOUR), 50, false]
+				]);
+			});
+		});
+	}
+);
+
+test(
+	'BIG_SPENDER_AGY names the binary even with no PATH',
+	{ skip: process.platform === 'win32' },
+	async () => {
+		await withSandbox(async (box) => {
+			const agy = await writeFakeAgy(box);
+			await withUsageApi(async (_api, seen, url) => {
+				const res = await collect(box, url, { BIG_SPENDER_AGY: join(agy.bin, 'agy') });
+				assert.equal(res.code, 0, res.stderr);
+				assert.equal(await agy.ran(), true);
+				assert.deepEqual(seen, []);
+				assert.equal(windows(res.snap, 'antigravity').length, 2);
+			});
+		});
+	}
+);
+
 test('a server too old for accounts gets the limits again without them', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
@@ -1592,6 +1767,7 @@ test('a server too old for accounts gets the limits again without them', async (
 					BIG_SPENDER_DEVICE_ID: 'laptop',
 					BIG_SPENDER_INGEST_URL: `http://127.0.0.1:${(ingest.address() as AddressInfo).port}/`,
 					BIG_SPENDER_INGEST_TOKEN: 'tok',
+					BIG_SPENDER_AGY: 'off',
 					BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${url}/agDaily`,
 					BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${url}/agProd`
 				});
