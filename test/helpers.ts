@@ -64,7 +64,9 @@ export async function withSandbox<T>(fn: (box: Sandbox) => Promise<T>): Promise<
 		const env = {
 			HOME: home,
 			XDG_CONFIG_HOME: join(home, '.config'),
-			XDG_CACHE_HOME: join(home, '.cache')
+			XDG_CACHE_HOME: join(home, '.cache'),
+			// A real agy on this machine would otherwise run; agy tests set their own.
+			BIG_SPENDER_AGY: 'off'
 		};
 		return fn({ home, env });
 	});
@@ -83,9 +85,12 @@ export async function seedPricing(
 
 const execFileAsync = promisify(execFile);
 
-export async function run(file: string, args: string[], env: Record<string, string>) {
+export async function run(file: string, args: string[], env: Record<string, string>, cwd?: string) {
 	try {
-		const { stdout, stderr } = await execFileAsync(process.execPath, [file, ...args], { env });
+		const { stdout, stderr } = await execFileAsync(process.execPath, [file, ...args], {
+			env,
+			cwd
+		});
 		return { code: 0, stdout, stderr };
 	} catch (err) {
 		const e = err as { code: number; stdout: string; stderr: string };

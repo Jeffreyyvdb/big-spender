@@ -21,11 +21,15 @@
 import { createHash, createHmac } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
+	accessSync,
+	constants as fsConstants,
 	createReadStream,
 	existsSync,
+	mkdtempSync,
 	readFileSync,
 	readdirSync,
 	realpathSync,
+	rmSync,
 	statSync
 } from 'node:fs';
 import {
@@ -39,8 +43,8 @@ import {
 	stat,
 	writeFile
 } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
 
 const SCHEMA_VERSION = 1;
@@ -757,6 +761,94 @@ const antigravityTokenFiles = () =>
 			: [])
 	].map((dir) => join(dir, ANTIGRAVITY_TOKEN_FILE));
 
+const OFF_WORDS = ['off', '0', 'false', 'no'];
+
+const isExecutable = (path) => {
+	try {
+		accessSync(path, fsConstants.X_OK);
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+};
+
+// The collector's own PATH is short under systemd, which leaves out mise and Homebrew.
+function agyBinary() {
+	const configured = setting('AGY');
+	if (OFF_WORDS.includes(configured.toLowerCase())) return undefined;
+	// Resolved here because agy runs in a temp dir.
+	if (configured) return resolve(configured);
+	const onPath = (process.env.PATH ?? '')
+		.split(delimiter)
+		.filter(Boolean)
+		.map((dir) => resolve(dir, 'agy'));
+	return [
+		...onPath,
+		join(HOME, '.local/bin/agy'),
+		join(HOME, '.local/share/mise/shims/agy'),
+		'/opt/homebrew/bin/agy',
+		'/usr/local/bin/agy'
+	].find(isExecutable);
+}
+
+// `agy usage --json` is the CLI's own quota check. It renews its login, which the token files
+// this module reads can't. Its log, which holds the signed-in email, is the only place the
+// account shows, so it goes to a file we read and delete.
+function agyLogin(binary) {
+	const dir = mkdtempSync(join(tmpdir(), 'big-spender-agy-'));
+	try {
+		const logFile = join(dir, 'agy.log');
+		const res = spawnSync(binary, ['--log-file', logFile, 'usage', '--json'], {
+			cwd: dir,
+			encoding: 'utf8',
+			timeout: 30_000,
+			// spawnSync waits for the child to exit, and SIGTERM can be caught.
+			killSignal: 'SIGKILL',
+			stdio: ['ignore', 'pipe', 'ignore']
+		});
+		if (res.status !== 0) {
+			throw new Error(
+				res.error || res.signal
+					? 'agy usage did not finish in time'
+					: `agy usage failed (exit ${res.status})`
+			);
+		}
+		let groups;
+		try {
+			const body = JSON.parse(res.stdout);
+			if (body?.status === 'SUCCESS') groups = body.command?.data?.groups;
+		} catch {
+			/* not JSON */
+		}
+		const buckets = Array.isArray(groups)
+			? groups.flatMap((g) => (Array.isArray(g?.buckets) ? g.buckets : []))
+			: [];
+		if (!buckets.length) throw new Error('agy usage gave no quota');
+		let log = '';
+		try {
+			log = readFileSync(logFile, 'utf8');
+		} catch {
+			/* no log, no account */
+		}
+		const email = (/applyAuthResult: email=(\S+?),/.exec(log) ??
+			/authenticated successfully as (\S+)/.exec(log))?.[1];
+		// Without an account its reading could be merged into another account's record of the same
+		// window and reset, so the token logins are polled instead.
+		const account = email?.trim().toLowerCase();
+		if (!account) throw new Error('agy usage did not say which account is signed in');
+		const apiBuckets = buckets.map((b) => ({
+			bucketId: b?.id,
+			window: b?.window,
+			disabled: b?.disabled,
+			remainingFraction: b?.remaining_fraction,
+			resetTime: b?.reset_time
+		}));
+		return { account, read: (nowMs) => antigravityWindows([{ buckets: apiBuckets }], nowMs) };
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
 const ANTIGRAVITY_WINDOWS = { '5h': ['five_hour', 300], weekly: ['seven_day', 10080] };
 
 // A window's length in ms from its name (`five_hour_gemini`), or NaN for a name it can't be.
@@ -782,7 +874,8 @@ function antigravityWindows(bodies, nowMs) {
 			const family = slug(b.bucketId.replace(/[-_](5h|weekly)$/, ''));
 			const window = `${base}_${family}`.slice(0, 40);
 			const resetsAtMs = Date.parse(b.resetTime);
-			if (!family || out.has(window) || !Number.isFinite(resetsAtMs)) continue;
+			// agy reports an unused bucket as reset at 1970-01-01.
+			if (!family || out.has(window) || !(resetsAtMs > 0)) continue;
 			// Protobuf's JSON leaves out a zero, so a bucket without remainingFraction is used up.
 			const remaining = typeof b.remainingFraction === 'number' ? b.remainingFraction : 0;
 			const reading = {
@@ -803,9 +896,15 @@ function antigravityWindows(bodies, nowMs) {
 const ANTIGRAVITY_USER_AGENT = `antigravity/hub/2.24.0 (aidev_client; os_type=${process.platform}; arch=${process.arch})`;
 const ANTIGRAVITY_QUOTA = 'v1internal:retrieveUserQuotaSummary';
 
+const agyLogins = () => {
+	const binary = agyBinary();
+	return binary ? [{ source: binary, load: () => agyLogin(binary) }] : [];
+};
+
 /**
  * One entry per provider. logins() lists every login on this machine as { source, load }, where
- * load() returns { creds, account? } or nothing when there is no login there. The same account
+ * load() returns { creds, account? } or nothing when there is no login there. A login may carry
+ * read(nowMs) instead of creds, for a source that answers with windows directly. The same account
  * is polled once, through the first of its logins that works. headers() returns the request
  * headers, or a string saying why the login is skipped. windows() reads the answers of the
  * endpoints that replied, in endpoint order.
@@ -875,6 +974,7 @@ const LIMIT_POLLERS = {
 	},
 	antigravity: {
 		logins: () => [
+			...agyLogins(),
 			...antigravityTokenFiles().map((path) => ({
 				source: path,
 				load: () => {
@@ -1030,7 +1130,7 @@ function loginsByAccount(provider, poller, accountKey) {
 async function pollLimits(state, nowMs) {
 	/** @type {{ window: string, resetsAtMs: number, account?: string, percent: number }[]} */
 	const polled = [];
-	if (['off', '0', 'false', 'no'].includes(setting('POLL_LIMITS').toLowerCase())) return polled;
+	if (OFF_WORDS.includes(setting('POLL_LIMITS').toLowerCase())) return polled;
 	// Without the key, a reading could only be stored under no account or an unkeyed hash, and
 	// either would later mix with the keyed records in state. So there is no poll.
 	const key = accountKey();
@@ -1049,7 +1149,9 @@ async function pollLimits(state, nowMs) {
 			for (const login of logins) {
 				try {
 					if (login.error) throw login.error;
-					const windows = await pollLogin(poller, login.creds, nowMs);
+					const windows = login.read
+						? login.read(nowMs)
+						: await pollLogin(poller, login.creds, nowMs);
 					const seen = [];
 					for (const w of windows) {
 						// An idle window gets no record, but codexRefusal still needs to know it was read.
