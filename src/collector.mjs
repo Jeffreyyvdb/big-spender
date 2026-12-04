@@ -2088,6 +2088,22 @@ async function* sessionEvents(dir) {
 
 const fromEnv = (name, ...rest) => (process.env[name] ? [join(process.env[name], ...rest)] : []);
 
+// CLAUDE_CONFIG_DIR and each T3 Code Claude instance home keep their sessions in their own projects
+// folder, often one per account. A folder that resolves to a default one or to one listed before
+// it (an instance that links its projects to ~/.claude/projects) is left out, so it is walked once.
+function claudeEnvPaths() {
+	const seen = new Set(SOURCES.claude.paths.map(realPath));
+	return [
+		...fromEnv('CLAUDE_CONFIG_DIR', 'projects'),
+		...t3InstanceHomes('claudeAgent').map((home) => join(home, 'projects'))
+	].filter((dir) => {
+		const real = realPath(dir);
+		if (seen.has(real)) return false;
+		seen.add(real);
+		return true;
+	});
+}
+
 // One SQLite database per conversation; its blobs are protobuf. `gen_metadata` rows (one per model
 // call) and `steps` rows each carry a usage message plus the usage of earlier attempts. The same
 // response is written to several rows and to several databases, sometimes with partial counts, so
@@ -3273,7 +3289,7 @@ async function readVibe(paths, ctx, provider) {
 const SOURCES = {
 	claude: {
 		paths: [join(HOME, '.claude', 'projects'), join(HOME, '.config', 'claude', 'projects')],
-		envPaths: () => fromEnv('CLAUDE_CONFIG_DIR', 'projects'),
+		envPaths: claudeEnvPaths,
 		read: jsonlReader((ctx) => claudeLineHandler(ctx.state, ctx.resolvePrice, ctx.cutoffMs)),
 		priceKeys: litellmKeys('anthropic')
 	},

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { basename, join } from 'node:path';
 import { createServer } from 'node:http';
@@ -274,6 +274,49 @@ test('a file that a default path and an override both reach goes to the provider
 			r.model
 		]);
 		assert.deepEqual(rows, [['codex', 'gpt-test']]);
+	});
+});
+
+test('T3 Code Claude instance homes are read, and a projects folder linked to another once', async () => {
+	await withSandbox(async ({ env, home }) => {
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
+		const ts = new Date(Date.now() - HOUR_MS).toISOString();
+		const writeSession = async (projects: string, id: string, input: number) => {
+			const dir = join(projects, 'p');
+			await mkdir(dir, { recursive: true });
+			const line = {
+				type: 'assistant',
+				timestamp: ts,
+				requestId: `req-${id}`,
+				sessionId: `session-${id}`,
+				message: { id: `msg-${id}`, model: 'claude-test', usage: { input_tokens: input } }
+			};
+			await writeFile(join(dir, `${id}.jsonl`), `${JSON.stringify(line)}\n`);
+		};
+		await writeSession(join(home, '.claude', 'projects'), 'default', 100);
+		await writeSession(join(home, 'claude-personal', 'projects'), 'personal', 20);
+		// Shares the default home's sessions, as an instance on the same account often does.
+		await mkdir(join(home, 'claude-shared'), { recursive: true });
+		await symlink(join(home, '.claude', 'projects'), join(home, 'claude-shared', 'projects'));
+		await mkdir(join(home, '.t3', 'userdata'), { recursive: true });
+		await writeFile(
+			join(home, '.t3', 'userdata', 'settings.json'),
+			JSON.stringify({
+				providerInstances: {
+					personal: { driver: 'claudeAgent', config: { homePath: '~/claude-personal' } },
+					shared: { driver: 'claudeAgent', config: { homePath: '~/claude-shared' } }
+				}
+			})
+		);
+		const res = await run(COLLECTOR, ['--dry-run'], { ...env, BIG_SPENDER_DEVICE_ID: 'laptop' });
+		assert.equal(res.code, 0, res.stderr);
+		const snap = JSON.parse(res.stdout);
+		assert.equal(
+			snap.hourly.reduce((sum: number, r: { inputTokens: number }) => sum + r.inputTokens, 0),
+			120
+		);
+		assert.equal(snap.sessionCounts['7d'].claude, 2);
+		assert.match(res.stderr, /read 2 changed file\(s\)/);
 	});
 });
 
