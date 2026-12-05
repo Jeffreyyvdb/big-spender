@@ -361,6 +361,8 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 	await copyAtomic(ctx.collector, paths.collector);
 	await copyAtomic(ctx.updater, paths.updater);
 	const node = nodeForSchedule(ctx);
+	// Again just before the schedule, which is what an uninstall meanwhile would see come back.
+	if (ctx.env.BIG_SPENDER_UPDATING === '1') await checkUpdateStillWanted(ctx, scheduler);
 	await scheduler.install(node, autoUpdate);
 	// Last, so a failed schedule leaves the old version on record and the next update retries.
 	const versionTmp = `${paths.versionFile}.${process.pid}.tmp`;

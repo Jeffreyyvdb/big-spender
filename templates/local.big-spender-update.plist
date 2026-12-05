@@ -14,12 +14,13 @@
 		<string>__HOME__/.local/share/big-spender/update.mjs</string>
 	</array>
 __ENVIRONMENT__
+	<!-- Half past, so the install it may run does not restart the collector's on-the-hour run. -->
 	<key>StartCalendarInterval</key>
 	<dict>
 		<key>Hour</key>
 		<integer>12</integer>
 		<key>Minute</key>
-		<integer>0</integer>
+		<integer>30</integer>
 	</dict>
 	<!--
 	  The update runs `install`, which rewrites and reloads this very agent when its file changed.

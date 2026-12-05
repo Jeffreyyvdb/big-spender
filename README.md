@@ -145,7 +145,7 @@ npx big-spender install --auto-update
 ```
 
 This adds a second schedule, daily (a systemd user timer `big-spender-update.timer` on Linux, a
-LaunchAgent `local.big-spender-update` at 12:00 on macOS). Each run installs the newest release on
+LaunchAgent `local.big-spender-update` at 12:30 on macOS). Each run installs the newest release on
 npm that is at least 3 days old and newer than the installed one. The delay is deliberate. The
 collector reads your Claude and Codex login tokens and the ingest token, so a bad release should
 not reach every machine on the day it is published. A new collector can also be rejected with

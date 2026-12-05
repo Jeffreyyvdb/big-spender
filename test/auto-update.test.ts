@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { main } from '../src/cli.ts';
 import { parseEnv } from '../src/envfile.ts';
@@ -118,7 +118,10 @@ test('launchd: the update agent is reloaded only when its plist changes', async 
 		await install(box, ['--auto-update'], { ...mac, ctl: first.ctl });
 		const text = await readFile(plist, 'utf8');
 		assert.match(text, /<string>local\.big-spender-update<\/string>/);
-		assert.match(text, /<key>Hour<\/key>\s*<integer>12<\/integer>/);
+		assert.match(
+			text,
+			/<key>Hour<\/key>\s*<integer>12<\/integer>\s*<key>Minute<\/key>\s*<integer>30<\/integer>/
+		);
 		assert.match(text, /<key>AbandonProcessGroup<\/key>\s*<true\/>/);
 		assert.doesNotMatch(text, /RunAtLoad/);
 		assert.equal(first.calls.filter((c) => c.endsWith('/local.big-spender-update')).length, 1);
@@ -191,5 +194,28 @@ test('a schedule that fails to install keeps the old version on record, so the n
 		};
 		assert.equal(await main(['install'], harness(box, { ctl: failing }).ctx), 1);
 		assert.equal(await readFile(join(p.share, 'version'), 'utf8'), '1.0.0\n');
+	});
+});
+
+test('an uninstall that lands while the updater install runs is not undone', async () => {
+	await withSandbox(async (box) => {
+		const p = paths(box);
+		await install(box, ['--auto-update']);
+		const units = [
+			'big-spender.service',
+			'big-spender.timer',
+			'big-spender-update.service',
+			'big-spender-update.timer'
+		];
+		// Legacy cleanup runs after the first check, so an uninstall is simulated there.
+		const uninstallMidway: Ctl = async (_cmd, args) => {
+			if (args.includes('usage-collector.service')) {
+				for (const u of units) await rm(join(p.units, u), { force: true });
+			}
+		};
+		const h = harness(box, { ctl: uninstallMidway, env: { BIG_SPENDER_UPDATING: '1' } });
+		assert.equal(await main(['install'], h.ctx), 1);
+		assert.match(h.err.join('\n'), /auto-update was turned off/);
+		for (const u of units) assert.equal(await exists(join(p.units, u)), false, u);
 	});
 });

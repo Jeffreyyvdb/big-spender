@@ -185,7 +185,7 @@ function launchd(
 	return {
 		check: async () => {},
 		describe: (autoUpdate) =>
-			`launchd agent (hourly + at login${autoUpdate ? ', plus a daily update at 12:00' : ''}). Log: ${join(paths.logsDir, 'big-spender.log')}`,
+			`launchd agent (hourly + at login${autoUpdate ? ', plus a daily update at 12:30' : ''}). Log: ${join(paths.logsDir, 'big-spender.log')}`,
 		findLegacy,
 		async removeLegacy() {
 			const found = await findLegacy();
