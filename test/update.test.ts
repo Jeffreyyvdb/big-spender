@@ -72,7 +72,10 @@ async function update(box: Sandbox, installed: string | null, releases: Release[
 				BIG_SPENDER_REGISTRY: registry,
 				BIG_SPENDER_NPX: npx
 			});
-			return { ...result, calls: await read() };
+			const calls = await read();
+			for (const c of calls)
+				assert.equal(c[1], `--registry=${registry}/`, 'npx uses the checked registry');
+			return { ...result, calls: calls.map((c) => c.filter((_, i) => i !== 1)) };
 		}
 	);
 }
@@ -116,6 +119,16 @@ test('does nothing when current, and never downgrades', async () => {
 		const ahead = await update(box, '0.3.0', releases);
 		assert.equal(ahead.code, 0);
 		assert.deepEqual(ahead.calls, []);
+	});
+});
+
+test('an installed prerelease is never downgraded, and its stable release replaces it', async () => {
+	await withSandbox(async (box) => {
+		const older = await update(box, '2.0.0-beta.1', [{ version: '1.9.9', ageDays: 5 }]);
+		assert.deepEqual(older.calls, []);
+
+		const stable = await update(box, '2.0.0-beta.1', [{ version: '2.0.0', ageDays: 5 }]);
+		assert.deepEqual(stable.calls, [['-y', 'big-spender@2.0.0', 'install']]);
 	});
 });
 

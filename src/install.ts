@@ -16,7 +16,7 @@ import { parseArgs } from 'node:util';
 import { UsageError, type Context } from './context.ts';
 import { parseEnv, removeEnv, renameLegacyKeys, setting, upsertEnv } from './envfile.ts';
 import { CURSOR_DEVICE_ID, DEVICE_ID } from './schema.ts';
-import { pickScheduler } from './scheduler.ts';
+import { pickScheduler, type Scheduler } from './scheduler.ts';
 
 // The collector removes its lock when it finishes, so one this young belongs to a live run.
 const LOCK_FRESH_MS = 30 * 60 * 1000;
@@ -181,6 +181,32 @@ async function existingSettings(ctx: Context): Promise<Existing> {
 	};
 }
 
+const VERSION = /^(\d+)\.(\d+)\.(\d+)(-.+)?$/;
+
+/** Whether `a` is a newer release than `b`; false when either is not a version. */
+function isNewer(a: string, b: string): boolean {
+	const [x, y] = [VERSION.exec(a), VERSION.exec(b)];
+	if (!x || !y) return false;
+	for (let i = 1; i <= 3; i++) if (x[i] !== y[i]) return Number(x[i]) > Number(y[i]);
+	return x[4] === undefined && y[4] !== undefined;
+}
+
+/**
+ * An install the daily update started checks that the machine still wants it: a manual install,
+ * uninstall or --no-auto-update may have run while the updater was reading the registry.
+ */
+async function checkUpdateStillWanted(ctx: Context, scheduler: Scheduler) {
+	if (!(await scheduler.hasUpdater())) {
+		throw new Error('auto-update was turned off while this update ran; nothing changed');
+	}
+	const installed = (await readText(ctx.paths.versionFile))?.trim() ?? '';
+	if (isNewer(installed, ctx.version)) {
+		throw new Error(
+			`this machine already runs ${installed}, newer than ${ctx.version}; nothing changed`
+		);
+	}
+}
+
 export const INSTALL_USAGE = `Usage: big-spender install --device <id> [--url <ingest url> | --local] [--rename] [--cursor] [--auto-update]
 
 Copies the collector to ~/.local/share/big-spender, schedules it hourly (systemd user timer on
@@ -243,6 +269,7 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 
 	const scheduler = pickScheduler(ctx.env, ctx.platform, paths, ctx.templatesDir, ctx.ctl);
 	await scheduler.check();
+	if (ctx.env.BIG_SPENDER_UPDATING === '1') await checkUpdateStillWanted(ctx, scheduler);
 
 	const legacySchedule = await scheduler.findLegacy();
 	const wasScheduled = join(paths.legacy.cacheDir, WAS_SCHEDULED);
@@ -326,11 +353,12 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 	await mkdir(paths.shareDir, { recursive: true });
 	await copyFile(ctx.collector, paths.collector);
 	await copyFile(ctx.updater, paths.updater);
+	const node = nodeForSchedule(ctx);
+	await scheduler.install(node, autoUpdate);
+	// Last, so a failed schedule leaves the old version on record and the next update retries.
 	const versionTmp = `${paths.versionFile}.${process.pid}.tmp`;
 	await writeFile(versionTmp, `${ctx.version}\n`);
 	await rename(versionTmp, paths.versionFile);
-	const node = nodeForSchedule(ctx);
-	await scheduler.install(node, autoUpdate);
 	if (autoUpdate && !(await exists(join(dirname(node), 'npx')))) {
 		ctx.err(
 			`warning: there is no npx next to ${node}, and the daily update runs npx, so it will fail unless npx is on the scheduler's PATH. Install npm for that node.`

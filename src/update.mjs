@@ -16,6 +16,14 @@ function newer(a, b) {
 	return false;
 }
 
+/** A stable release is newer than an installed prerelease of the same version, never older. */
+function newerThanInstalled(candidate, installed) {
+	const m = /^(\d+)\.(\d+)\.(\d+)(-.+)?$/.exec(installed ?? '');
+	if (!m) return true;
+	const have = m.slice(1, 4).map(Number);
+	return newer(candidate, have) || (m[4] !== undefined && !newer(have, candidate));
+}
+
 /** The highest stable, non-deprecated release past the cooldown, and it only if it is newer than `installed`. */
 function pickVersion(packument, installed, now) {
 	let best = null;
@@ -26,8 +34,7 @@ function pickVersion(packument, installed, now) {
 		if (best === null || newer(parts, parse(best))) best = version;
 	}
 	if (best === null) return { newest: null, target: null };
-	const have = installed && parse(installed);
-	return { newest: best, target: have && !newer(parse(best), have) ? null : best };
+	return { newest: best, target: newerThanInstalled(parse(best), installed) ? best : null };
 }
 
 function installedVersion() {
@@ -41,12 +48,14 @@ function installedVersion() {
 	}
 }
 
+// npx is pointed at the same registry, so the version it installs is the one whose age was checked.
+const REGISTRY = (process.env.BIG_SPENDER_REGISTRY || 'https://registry.npmjs.org').replace(
+	/\/$/,
+	''
+);
+
 async function fetchPackument() {
-	const registry = (process.env.BIG_SPENDER_REGISTRY || 'https://registry.npmjs.org').replace(
-		/\/$/,
-		''
-	);
-	const res = await fetch(`${registry}/big-spender`, { signal: AbortSignal.timeout(30_000) });
+	const res = await fetch(`${REGISTRY}/big-spender`, { signal: AbortSignal.timeout(30_000) });
 	if (!res.ok) throw new Error(`registry answered HTTP ${res.status}`);
 	return res.json();
 }
@@ -66,11 +75,15 @@ const runInstall = (version) =>
 			PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter),
 			BIG_SPENDER_UPDATING: '1'
 		};
-		const child = spawn(npxPath(), ['-y', `big-spender@${version}`, 'install'], {
-			env,
-			stdio: 'inherit',
-			detached: true
-		});
+		const child = spawn(
+			npxPath(),
+			['-y', `--registry=${REGISTRY}/`, `big-spender@${version}`, 'install'],
+			{
+				env,
+				stdio: 'inherit',
+				detached: true
+			}
+		);
 		child.on('error', (err) => {
 			console.error(`big-spender update: could not run npx: ${err.message}`);
 			resolve(1);

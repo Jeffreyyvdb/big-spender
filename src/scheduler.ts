@@ -18,6 +18,8 @@ export type Scheduler = {
 	/** Converges the schedule on the templates: the collector always, the daily updater iff `autoUpdate`. */
 	install(node: string, autoUpdate: boolean): Promise<void>;
 	uninstall(): Promise<void>;
+	/** Whether the daily update job is installed. */
+	hasUpdater(): Promise<boolean>;
 	/** Runs the collector once now. Some schedulers already do that when enabled. */
 	runNow(): Promise<void>;
 	describe(autoUpdate: boolean): string;
@@ -131,6 +133,7 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 				await ctl('systemctl', [...user, 'enable', '--now', `${name}.timer`]);
 			}
 		},
+		hasUpdater: () => exists(join(paths.systemdDir, `${JOBS.updater.name}.timer`)),
 		async uninstall() {
 			for (const { name } of Object.values(JOBS)) await remove(name);
 			await ctl('systemctl', [...user, 'daemon-reload']);
@@ -211,6 +214,7 @@ function launchd(
 			await bootout(label(JOBS.updater));
 			await ctl('launchctl', ['bootstrap', domain, file]);
 		},
+		hasUpdater: () => exists(plistPath(JOBS.updater)),
 		async uninstall() {
 			for (const job of Object.values(JOBS)) await remove(job);
 		},

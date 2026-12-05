@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   ~/Library/LaunchAgents/local.big-spender-update.plist
-  `big-spender install --auto-update` replaces __HOME__ and __NODE__.
+  `big-spender install` writes this file when auto-update is on, replacing __HOME__ and __NODE__.
 -->
 <plist version="1.0">
 <dict>

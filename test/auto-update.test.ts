@@ -150,3 +150,46 @@ test('launchd: the update agent is reloaded only when its plist changes', async 
 		assert.ok(off.calls.some((c) => c.endsWith('/local.big-spender-update')));
 	});
 });
+
+test('an install the updater started stops when auto-update was turned off meanwhile', async () => {
+	await withSandbox(async (box) => {
+		const p = paths(box);
+		await install(box, ['--auto-update']);
+		assert.equal(await main(['uninstall'], harness(box).ctx), 0);
+		const h = harness(box, { env: { BIG_SPENDER_UPDATING: '1' } });
+		assert.equal(await main(['install'], h.ctx), 1);
+		assert.match(h.err.join('\n'), /auto-update was turned off/);
+		assert.equal(await exists(join(p.units, 'big-spender.timer')), false);
+		assert.equal(await exists(join(p.units, 'big-spender-update.timer')), false);
+	});
+});
+
+test('an install the updater started never replaces a newer version', async () => {
+	await withSandbox(async (box) => {
+		const p = paths(box);
+		await install(box, ['--auto-update']);
+		await writeFile(join(p.share, 'version'), '1.3.0\n');
+		const h = harness(box, { env: { BIG_SPENDER_UPDATING: '1' } });
+		assert.equal(await main(['install'], h.ctx), 1);
+		assert.match(h.err.join('\n'), /already runs 1\.3\.0, newer than 1\.2\.3/);
+		assert.equal(await readFile(join(p.share, 'version'), 'utf8'), '1.3.0\n');
+
+		await writeFile(join(p.share, 'version'), '1.2.3-beta.1\n');
+		const ok = harness(box, { env: { BIG_SPENDER_UPDATING: '1' } });
+		assert.equal(await main(['install'], ok.ctx), 0, ok.err.join('\n'));
+		assert.equal(await readFile(join(p.share, 'version'), 'utf8'), '1.2.3\n');
+	});
+});
+
+test('a schedule that fails to install keeps the old version on record, so the next update retries', async () => {
+	await withSandbox(async (box) => {
+		const p = paths(box);
+		await install(box, ['--auto-update']);
+		await writeFile(join(p.share, 'version'), '1.0.0\n');
+		const failing: Ctl = async (_cmd, args) => {
+			if (args.includes('enable')) throw new Error('Failed to enable unit');
+		};
+		assert.equal(await main(['install'], harness(box, { ctl: failing }).ctx), 1);
+		assert.equal(await readFile(join(p.share, 'version'), 'utf8'), '1.0.0\n');
+	});
+});
