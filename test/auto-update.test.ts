@@ -124,8 +124,12 @@ test('launchd: the update agent is reloaded only when its plist changes', async 
 		assert.equal(first.calls.filter((c) => c.endsWith('/local.big-spender-update')).length, 1);
 		assert.equal(first.calls.filter((c) => c.endsWith(plist)).length, 1);
 
+		const manual = recordingCtl();
+		await install(box, [], { ...mac, ctl: manual.ctl });
+		assert.equal(manual.calls.filter((c) => c.endsWith('/local.big-spender-update')).length, 1);
+
 		const same = recordingCtl();
-		await install(box, [], { ...mac, ctl: same.ctl });
+		await install(box, [], { ...mac, ctl: same.ctl, env: { BIG_SPENDER_UPDATING: '1' } });
 		assert.equal(
 			same.calls.some((c) => c.includes('local.big-spender-update')),
 			false,
@@ -135,7 +139,7 @@ test('launchd: the update agent is reloaded only when its plist changes', async 
 
 		await writeFile(plist, `${text}<!-- stale -->\n`);
 		const changed = recordingCtl();
-		await install(box, [], { ...mac, ctl: changed.ctl });
+		await install(box, [], { ...mac, ctl: changed.ctl, env: { BIG_SPENDER_UPDATING: '1' } });
 		assert.equal(await readFile(plist, 'utf8'), text);
 		assert.equal(changed.calls.filter((c) => c.endsWith('/local.big-spender-update')).length, 1);
 		assert.equal(changed.calls.filter((c) => c.endsWith(plist)).length, 1);

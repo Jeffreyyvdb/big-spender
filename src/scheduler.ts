@@ -141,7 +141,13 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 	};
 }
 
-function launchd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Scheduler {
+function launchd(
+	paths: Paths,
+	templatesDir: string,
+	ctl: Ctl,
+	xdg: Xdg,
+	fromUpdater: boolean
+): Scheduler {
 	const label = (job: { name: string }) => `local.${job.name}`;
 	const plistPath = (job: { name: string }) => join(paths.launchAgentsDir, `${label(job)}.plist`);
 	const domain = `gui/${process.getuid?.() ?? 0}`;
@@ -195,11 +201,12 @@ function launchd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 			await ctl('launchctl', ['bootstrap', domain, plistPath(JOBS.collector)]);
 
 			if (!autoUpdate) return remove(JOBS.updater);
-			// Install may be running as a child of this very agent, and bootout would end it, so an
-			// agent that is already loaded with the same content is left alone.
+			// An install the update agent started leaves that agent alone unless its file changed:
+			// nothing would change, and the reload would end the run that started it.
 			const updater = await renderPlist(JOBS.updater, node);
 			const file = plistPath(JOBS.updater);
-			if ((await readFile(file, 'utf8').catch(() => undefined)) === updater) return;
+			const current = await readFile(file, 'utf8').catch(() => undefined);
+			if (fromUpdater && current === updater) return;
 			await writeFile(file, updater);
 			await bootout(label(JOBS.updater));
 			await ctl('launchctl', ['bootstrap', domain, file]);
@@ -225,7 +232,7 @@ export function pickScheduler(
 	);
 	const table: Partial<Record<NodeJS.Platform, () => Scheduler>> = {
 		linux: () => systemd(paths, templatesDir, ctl, xdg),
-		darwin: () => launchd(paths, templatesDir, ctl, xdg)
+		darwin: () => launchd(paths, templatesDir, ctl, xdg, env.BIG_SPENDER_UPDATING === '1')
 	};
 	const make = table[platform] ?? (env.BIG_SPENDER_SCHEDULER === 'none' ? table.linux : undefined);
 	if (!make)

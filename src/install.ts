@@ -329,7 +329,13 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 	const versionTmp = `${paths.versionFile}.${process.pid}.tmp`;
 	await writeFile(versionTmp, `${ctx.version}\n`);
 	await rename(versionTmp, paths.versionFile);
-	await scheduler.install(nodeForSchedule(ctx), autoUpdate);
+	const node = nodeForSchedule(ctx);
+	await scheduler.install(node, autoUpdate);
+	if (autoUpdate && !(await exists(join(dirname(node), 'npx')))) {
+		ctx.err(
+			`warning: there is no npx next to ${node}, and the daily update runs npx, so it will fail unless npx is on the scheduler's PATH. Install npm for that node.`
+		);
+	}
 
 	for (const line of log) ctx.out(line);
 	ctx.out(`Scheduled with ${scheduler.describe(autoUpdate)}`);
