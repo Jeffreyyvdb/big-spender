@@ -41,6 +41,13 @@ async function writePrivate(path: string, text: string) {
 	await chmod(path, 0o600);
 }
 
+/** A scheduled run that starts mid-copy would otherwise load a half-written script. */
+async function copyAtomic(from: string, to: string) {
+	const tmp = `${to}.${process.pid}.tmp`;
+	await copyFile(from, tmp);
+	await rename(tmp, to);
+}
+
 /** The `node` on PATH if it is new enough (stable across upgrades), else the one running us. */
 function nodeForSchedule(ctx: Context): string {
 	for (const dir of (ctx.env.PATH ?? '').split(delimiter).filter(Boolean)) {
@@ -351,8 +358,8 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 	await writePrivate(paths.envFile, autoUpdateText);
 
 	await mkdir(paths.shareDir, { recursive: true });
-	await copyFile(ctx.collector, paths.collector);
-	await copyFile(ctx.updater, paths.updater);
+	await copyAtomic(ctx.collector, paths.collector);
+	await copyAtomic(ctx.updater, paths.updater);
 	const node = nodeForSchedule(ctx);
 	await scheduler.install(node, autoUpdate);
 	// Last, so a failed schedule leaves the old version on record and the next update retries.
