@@ -71,10 +71,15 @@ async function requireManager(ctl: Ctl) {
 /** XDG dirs set at install time, which the scheduled collector must see to use the same files. */
 type Xdg = [name: string, value: string][];
 
-/** The two scheduled jobs: the hourly collector, and the daily updater that `--auto-update` adds. */
-const JOBS = {
-	collector: { name: 'big-spender' },
-	updater: { name: 'big-spender-update' }
+type Job = { name: string; env: Xdg };
+
+/**
+ * The two scheduled jobs: the hourly collector, and the daily updater that `--auto-update` adds.
+ * The updater's environment marks the install it starts, which a hand-run `big-spender update` does not.
+ */
+const JOBS: Record<'collector' | 'updater', Job> = {
+	collector: { name: 'big-spender', env: [] },
+	updater: { name: 'big-spender-update', env: [['BIG_SPENDER_UPDATING', '1']] }
 };
 
 function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Scheduler {
@@ -114,7 +119,7 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 			await mkdir(paths.systemdDir, { recursive: true });
 			const wanted = autoUpdate ? [JOBS.collector, JOBS.updater] : [JOBS.collector];
 			if (!autoUpdate) await remove(JOBS.updater.name);
-			for (const { name } of wanted) {
+			for (const { name, env } of wanted) {
 				const [service, timer] = unitFiles(name);
 				await writeFile(
 					join(paths.systemdDir, service),
@@ -122,7 +127,9 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 						__NODE__: node,
 						__HOME__: paths.home,
 						__ENV_FILE__: paths.envFile,
-						'__ENVIRONMENT__\n': xdg.map(([k, v]) => `Environment="${k}=${v}"\n`).join('')
+						'__ENVIRONMENT__\n': [...xdg, ...env]
+							.map(([k, v]) => `Environment="${k}=${v}"\n`)
+							.join('')
 					})
 				);
 				await copyFile(join(templatesDir, timer), join(paths.systemdDir, timer));
@@ -156,16 +163,18 @@ function launchd(
 	const domain = `gui/${process.getuid?.() ?? 0}`;
 	const bootout = (name: string) =>
 		ctl('launchctl', ['bootout', `${domain}/${name}`], { tolerate: true });
-	const renderPlist = (job: { name: string }, node: string) =>
-		render(templatesDir, `${label(job)}.plist`, {
+	const renderPlist = (job: Job, node: string) => {
+		const env = [...xdg, ...job.env];
+		return render(templatesDir, `${label(job)}.plist`, {
 			__NODE__: node,
 			__HOME__: paths.home,
-			'__ENVIRONMENT__\n': xdg.length
-				? `\t<key>EnvironmentVariables</key>\n\t<dict>\n${xdg
+			'__ENVIRONMENT__\n': env.length
+				? `\t<key>EnvironmentVariables</key>\n\t<dict>\n${env
 						.map(([k, v]) => `\t\t<key>${k}</key>\n\t\t<string>${v}</string>\n`)
 						.join('')}\t</dict>\n`
 				: ''
 		});
+	};
 	const remove = async (job: { name: string }) => {
 		await bootout(label(job));
 		await rm(plistPath(job), { force: true });

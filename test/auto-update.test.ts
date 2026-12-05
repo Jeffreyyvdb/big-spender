@@ -56,6 +56,11 @@ test('systemd: --auto-update sets the key and the update units, a plain rerun ke
 		assert.equal(parseEnv(await readFile(p.env, 'utf8')).BIG_SPENDER_AUTO_UPDATE, 'on');
 		const service = await readFile(join(p.units, 'big-spender-update.service'), 'utf8');
 		assert.match(service, /ExecStart=\S+ %h\/\.local\/share\/big-spender\/update\.mjs/);
+		assert.match(service, /^Environment="BIG_SPENDER_UPDATING=1"$/m);
+		assert.doesNotMatch(
+			await readFile(join(p.units, 'big-spender.service'), 'utf8'),
+			/BIG_SPENDER_UPDATING/
+		);
 		assert.match(
 			await readFile(join(p.units, 'big-spender-update.timer'), 'utf8'),
 			/OnCalendar=daily/
@@ -124,6 +129,7 @@ test('launchd: the update agent is reloaded only when its plist changes', async 
 		);
 		assert.match(text, /<key>AbandonProcessGroup<\/key>\s*<true\/>/);
 		assert.doesNotMatch(text, /RunAtLoad/);
+		assert.match(text, /<key>BIG_SPENDER_UPDATING<\/key>\s*<string>1<\/string>/);
 		assert.equal(first.calls.filter((c) => c.endsWith('/local.big-spender-update')).length, 1);
 		assert.equal(first.calls.filter((c) => c.endsWith(plist)).length, 1);
 
@@ -172,10 +178,16 @@ test('an install the updater started never replaces a newer version', async () =
 		const p = paths(box);
 		await install(box, ['--auto-update']);
 		await writeFile(join(p.share, 'version'), '1.3.0\n');
+		const files = [join(p.share, 'collector.mjs'), join(p.share, 'update.mjs')];
+		for (const f of files) await writeFile(f, `// 1.3.0 copy of ${f}\n`);
+		const env = (await readFile(p.env, 'utf8')).replace('BIG_SPENDER_AUTO_UPDATE=on\n', '');
+		await writeFile(p.env, env);
 		const h = harness(box, { env: { BIG_SPENDER_UPDATING: '1' } });
 		assert.equal(await main(['install'], h.ctx), 1);
 		assert.match(h.err.join('\n'), /already runs 1\.3\.0, newer than 1\.2\.3/);
 		assert.equal(await readFile(join(p.share, 'version'), 'utf8'), '1.3.0\n');
+		for (const f of files) assert.equal(await readFile(f, 'utf8'), `// 1.3.0 copy of ${f}\n`);
+		assert.equal(await readFile(p.env, 'utf8'), env);
 
 		await writeFile(join(p.share, 'version'), '1.2.3-beta.1\n');
 		const ok = harness(box, { env: { BIG_SPENDER_UPDATING: '1' } });
@@ -213,9 +225,12 @@ test('an uninstall that lands while the updater install runs is not undone', asy
 				for (const u of units) await rm(join(p.units, u), { force: true });
 			}
 		};
+		const scripts = [join(p.share, 'collector.mjs'), join(p.share, 'update.mjs')];
+		for (const f of scripts) await writeFile(f, '// newer copy\n');
 		const h = harness(box, { ctl: uninstallMidway, env: { BIG_SPENDER_UPDATING: '1' } });
 		assert.equal(await main(['install'], h.ctx), 1);
 		assert.match(h.err.join('\n'), /auto-update was turned off/);
 		for (const u of units) assert.equal(await exists(join(p.units, u)), false, u);
+		for (const f of scripts) assert.equal(await readFile(f, 'utf8'), '// newer copy\n');
 	});
 });

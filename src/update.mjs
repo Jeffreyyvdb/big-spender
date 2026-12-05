@@ -72,8 +72,7 @@ const runInstall = (version) =>
 	new Promise((resolve) => {
 		const env = {
 			...process.env,
-			PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter),
-			BIG_SPENDER_UPDATING: '1'
+			PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter)
 		};
 		const child = spawn(
 			npxPath(),

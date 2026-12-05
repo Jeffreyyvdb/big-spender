@@ -182,3 +182,29 @@ test('big-spender update runs the bundled updater and returns its exit code', as
 		);
 	});
 });
+
+test('the install it starts is marked as the update job only when the job started the updater', async () => {
+	await withSandbox(async (box) => {
+		const seen = join(box.home, 'seen');
+		const npx = join(box.home, 'env-npx');
+		await writeFile(
+			npx,
+			`#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(seen)}, (process.env.BIG_SPENDER_UPDATING ?? 'unset') + '\\n');\n`
+		);
+		await chmod(npx, 0o755);
+		await withRegistry(
+			() => ({ status: 200, body: packument([{ version: '9.0.0', ageDays: 5 }]) }),
+			async (registry) => {
+				const env = {
+					...box.env,
+					PATH: process.env.PATH ?? '',
+					BIG_SPENDER_REGISTRY: registry,
+					BIG_SPENDER_NPX: npx
+				};
+				assert.equal((await run(UPDATER, [], env)).code, 0);
+				assert.equal((await run(UPDATER, [], { ...env, BIG_SPENDER_UPDATING: '1' })).code, 0);
+			}
+		);
+		assert.equal(await readFile(seen, 'utf8'), 'unset\n1\n');
+	});
+});
