@@ -155,6 +155,7 @@ const SERVER_KEYS = [
 	'USAGE_INGEST_URL',
 	'USAGE_INGEST_TOKEN'
 ];
+const AUTO_UPDATE_KEY = 'BIG_SPENDER_AUTO_UPDATE';
 const LOCAL_KEYS = ['BIG_SPENDER_LOCAL_DIR', 'BIG_SPENDER_ACCOUNT_KEY'];
 
 type Existing = {
@@ -180,7 +181,7 @@ async function existingSettings(ctx: Context): Promise<Existing> {
 	};
 }
 
-export const INSTALL_USAGE = `Usage: big-spender install --device <id> [--url <ingest url> | --local] [--rename] [--cursor]
+export const INSTALL_USAGE = `Usage: big-spender install --device <id> [--url <ingest url> | --local] [--rename] [--cursor] [--auto-update]
 
 Copies the collector to ~/.local/share/big-spender, schedules it hourly (systemd user timer on
 Linux, launchd agent on macOS) and runs it once. The ingest token comes from the existing env
@@ -194,7 +195,11 @@ A machine that already has a device id keeps it: --device with a different id ne
 because the server would count the same history twice, under the old id and the new one.
 --cursor also reads your Cursor account's usage from Cursor's API and sends it as the device
 "cursor". The Cursor API key comes from BIG_SPENDER_CURSOR_API_KEY or a hidden prompt. Set it up
-on one machine only. Re-running install without --cursor keeps a key that is already set.`;
+on one machine only. Re-running install without --cursor keeps a key that is already set.
+--auto-update also installs a daily job (systemd timer or launchd agent) that runs
+\`big-spender update\`: it installs the newest release that is at least 3 days old. The delay keeps a
+bad release, or a collector newer than your server, from reaching every machine at once.
+--no-auto-update removes that job. With neither flag, the setting already in the env file stays.`;
 
 export async function install(args: string[], ctx: Context): Promise<number> {
 	const { values } = parseArgs({
@@ -204,7 +209,9 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 			url: { type: 'string' },
 			local: { type: 'boolean' },
 			rename: { type: 'boolean' },
-			cursor: { type: 'boolean' }
+			cursor: { type: 'boolean' },
+			'auto-update': { type: 'boolean' },
+			'no-auto-update': { type: 'boolean' }
 		},
 		strict: true
 	});
@@ -213,6 +220,9 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 		throw new UsageError(
 			'--local keeps usage on this machine, so it cannot be combined with --url'
 		);
+	}
+	if (values['auto-update'] && values['no-auto-update']) {
+		throw new UsageError('--auto-update and --no-auto-update cannot be combined');
 	}
 	const existing = await existingSettings(ctx);
 	const local = values.local ?? (values.url === undefined && existing.localDir !== '');
@@ -305,14 +315,24 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 				BIG_SPENDER_INGEST_TOKEN: token,
 				...cursorSetting
 			});
-	await writePrivate(paths.envFile, envText);
+	const autoUpdateText = values['auto-update']
+		? upsertEnv(envText, { [AUTO_UPDATE_KEY]: 'on' })
+		: values['no-auto-update']
+			? removeEnv(envText, [AUTO_UPDATE_KEY])
+			: envText;
+	const autoUpdate = parseEnv(autoUpdateText)[AUTO_UPDATE_KEY] === 'on';
+	await writePrivate(paths.envFile, autoUpdateText);
 
 	await mkdir(paths.shareDir, { recursive: true });
 	await copyFile(ctx.collector, paths.collector);
-	await scheduler.install(nodeForSchedule(ctx));
+	await copyFile(ctx.updater, paths.updater);
+	const versionTmp = `${paths.versionFile}.${process.pid}.tmp`;
+	await writeFile(versionTmp, `${ctx.version}\n`);
+	await rename(versionTmp, paths.versionFile);
+	await scheduler.install(nodeForSchedule(ctx), autoUpdate);
 
 	for (const line of log) ctx.out(line);
-	ctx.out(`Scheduled with ${scheduler.describe}`);
+	ctx.out(`Scheduled with ${scheduler.describe(autoUpdate)}`);
 	try {
 		await scheduler.runNow();
 	} catch (err) {

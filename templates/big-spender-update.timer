@@ -1,0 +1,12 @@
+# ~/.config/systemd/user/big-spender-update.timer
+[Unit]
+Description=Daily big-spender update check
+
+[Timer]
+OnCalendar=daily
+# Run at boot/login if a run was missed while the machine was off.
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

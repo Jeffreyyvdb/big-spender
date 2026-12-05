@@ -1,0 +1,12 @@
+# ~/.config/systemd/user/big-spender-update.service (`big-spender install --auto-update` replaces __NODE__)
+[Unit]
+Description=Update big-spender to the newest release that is at least 3 days old
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+__ENVIRONMENT__
+ExecStart=__NODE__ %h/.local/share/big-spender/update.mjs
+Nice=10
+IOSchedulingClass=idle

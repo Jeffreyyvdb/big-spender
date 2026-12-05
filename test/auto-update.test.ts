@@ -1,0 +1,148 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { access, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { main } from '../src/cli.ts';
+import { parseEnv } from '../src/envfile.ts';
+import type { Ctl } from '../src/scheduler.ts';
+import { harness, withSandbox, type Sandbox } from './helpers.ts';
+
+const URL_ = 'https://example.com/api/usage/ingest';
+
+const exists = (path: string) =>
+	access(path).then(
+		() => true,
+		() => false
+	);
+
+function recordingCtl() {
+	const calls: string[] = [];
+	const ctl: Ctl = async (cmd, args) => {
+		calls.push(`${cmd} ${args.join(' ')}`);
+	};
+	return { calls, ctl };
+}
+
+const paths = (box: Sandbox) => ({
+	env: join(box.env.XDG_CONFIG_HOME, 'big-spender', 'env'),
+	units: join(box.env.XDG_CONFIG_HOME, 'systemd', 'user'),
+	share: join(box.home, '.local', 'share', 'big-spender'),
+	agents: join(box.home, 'Library', 'LaunchAgents')
+});
+
+async function install(box: Sandbox, flags: string[], opts: Parameters<typeof harness>[1] = {}) {
+	const h = harness(box, { answers: [URL_, 'tok'], ...opts });
+	assert.equal(await main(['install', '--device', 'laptop', ...flags], h.ctx), 0, h.err.join('\n'));
+	return h;
+}
+
+test('install records its version and copies the updater, with or without auto-update', async () => {
+	await withSandbox(async (box) => {
+		const { calls, ctl } = recordingCtl();
+		await install(box, [], { ctl });
+		const p = paths(box);
+		assert.equal(await readFile(join(p.share, 'version'), 'utf8'), '1.2.3\n');
+		assert.equal(await exists(join(p.share, 'update.mjs')), true);
+		assert.equal(await exists(join(p.units, 'big-spender-update.timer')), false);
+		assert.ok(calls.includes('systemctl --user disable --now big-spender-update.timer'));
+	});
+});
+
+test('systemd: --auto-update sets the key and the update units, a plain rerun keeps them, --no-auto-update removes them', async () => {
+	await withSandbox(async (box) => {
+		const p = paths(box);
+		const on = recordingCtl();
+		await install(box, ['--auto-update'], { ctl: on.ctl });
+		assert.equal(parseEnv(await readFile(p.env, 'utf8')).BIG_SPENDER_AUTO_UPDATE, 'on');
+		const service = await readFile(join(p.units, 'big-spender-update.service'), 'utf8');
+		assert.match(service, /ExecStart=\S+ %h\/\.local\/share\/big-spender\/update\.mjs/);
+		assert.match(
+			await readFile(join(p.units, 'big-spender-update.timer'), 'utf8'),
+			/OnCalendar=daily/
+		);
+		assert.ok(on.calls.includes('systemctl --user enable --now big-spender-update.timer'));
+		assert.ok(on.calls.includes('systemctl --user enable --now big-spender.timer'));
+		assert.equal(
+			on.calls.some((c) => /(start|restart) big-spender-update/.test(c)),
+			false
+		);
+
+		const keep = recordingCtl();
+		await install(box, [], { ctl: keep.ctl });
+		assert.equal(parseEnv(await readFile(p.env, 'utf8')).BIG_SPENDER_AUTO_UPDATE, 'on');
+		assert.ok(keep.calls.includes('systemctl --user enable --now big-spender-update.timer'));
+
+		const off = recordingCtl();
+		await install(box, ['--no-auto-update'], { ctl: off.ctl });
+		assert.equal(parseEnv(await readFile(p.env, 'utf8')).BIG_SPENDER_AUTO_UPDATE, undefined);
+		assert.ok(off.calls.includes('systemctl --user disable --now big-spender-update.timer'));
+		assert.equal(await exists(join(p.units, 'big-spender-update.service')), false);
+		assert.equal(await exists(join(p.units, 'big-spender-update.timer')), false);
+		assert.equal(await exists(join(p.units, 'big-spender.timer')), true);
+	});
+});
+
+test('install refuses --auto-update together with --no-auto-update', async () => {
+	await withSandbox(async (box) => {
+		const h = harness(box, { answers: [URL_, 'tok'] });
+		const args = ['install', '--device', 'laptop', '--auto-update', '--no-auto-update'];
+		assert.equal(await main(args, h.ctx), 2);
+	});
+});
+
+test('uninstall removes both jobs on systemd and launchd', async () => {
+	await withSandbox(async (box) => {
+		const p = paths(box);
+		await install(box, ['--auto-update']);
+		assert.equal(await main(['uninstall'], harness(box).ctx), 0);
+		for (const f of ['service', 'timer']) {
+			assert.equal(await exists(join(p.units, `big-spender-update.${f}`)), false);
+			assert.equal(await exists(join(p.units, `big-spender.${f}`)), false);
+		}
+
+		await install(box, ['--auto-update'], { platform: 'darwin' });
+		const { calls, ctl } = recordingCtl();
+		assert.equal(await main(['uninstall'], harness(box, { platform: 'darwin', ctl }).ctx), 0);
+		assert.equal(await exists(join(p.agents, 'local.big-spender-update.plist')), false);
+		assert.equal(await exists(join(p.agents, 'local.big-spender.plist')), false);
+		assert.ok(calls.some((c) => c.endsWith('/local.big-spender-update')));
+	});
+});
+
+test('launchd: the update agent is reloaded only when its plist changes', async () => {
+	await withSandbox(async (box) => {
+		const p = paths(box);
+		const plist = join(p.agents, 'local.big-spender-update.plist');
+		const mac = { platform: 'darwin' as const };
+		const first = recordingCtl();
+		await install(box, ['--auto-update'], { ...mac, ctl: first.ctl });
+		const text = await readFile(plist, 'utf8');
+		assert.match(text, /<string>local\.big-spender-update<\/string>/);
+		assert.match(text, /<key>Hour<\/key>\s*<integer>12<\/integer>/);
+		assert.match(text, /<key>AbandonProcessGroup<\/key>\s*<true\/>/);
+		assert.doesNotMatch(text, /RunAtLoad/);
+		assert.equal(first.calls.filter((c) => c.endsWith('/local.big-spender-update')).length, 1);
+		assert.equal(first.calls.filter((c) => c.endsWith(plist)).length, 1);
+
+		const same = recordingCtl();
+		await install(box, [], { ...mac, ctl: same.ctl });
+		assert.equal(
+			same.calls.some((c) => c.includes('local.big-spender-update')),
+			false,
+			same.calls.join('\n')
+		);
+		assert.ok(same.calls.some((c) => c.endsWith('/local.big-spender')));
+
+		await writeFile(plist, `${text}<!-- stale -->\n`);
+		const changed = recordingCtl();
+		await install(box, [], { ...mac, ctl: changed.ctl });
+		assert.equal(await readFile(plist, 'utf8'), text);
+		assert.equal(changed.calls.filter((c) => c.endsWith('/local.big-spender-update')).length, 1);
+		assert.equal(changed.calls.filter((c) => c.endsWith(plist)).length, 1);
+
+		const off = recordingCtl();
+		await install(box, ['--no-auto-update'], { ...mac, ctl: off.ctl });
+		assert.equal(await exists(plist), false);
+		assert.ok(off.calls.some((c) => c.endsWith('/local.big-spender-update')));
+	});
+});

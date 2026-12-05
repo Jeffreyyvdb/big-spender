@@ -133,6 +133,31 @@ Remove the schedule with `big-spender uninstall`. The env file and the state are
 
 `big-spender status` prints the last 24 hours on this machine and sends nothing.
 
+#### Updating
+
+A machine stays on the version you last installed. To update it, run the install command again
+(`npx big-spender@latest install`); it keeps the device id, URL and token you already set.
+
+To have each machine do that itself, install once with `--auto-update`:
+
+```sh
+npx big-spender install --auto-update
+```
+
+This adds a second schedule, daily (a systemd user timer `big-spender-update.timer` on Linux, a
+LaunchAgent `local.big-spender-update` at 12:00 on macOS). Each run installs the newest release on
+npm that is at least 3 days old and newer than the installed one. The delay is deliberate. The
+collector reads your Claude and Codex login tokens and the ingest token, so a bad release should
+not reach every machine on the day it is published. A new collector can also be rejected with
+`422` by a server you have not redeployed yet, and the delay leaves you time to do that. Deprecated
+releases and prereleases are skipped.
+
+An update is a full `npx big-spender@<version> install`, so npm checks the package's integrity
+as it does for any install. The setting lives in the env file as `BIG_SPENDER_AUTO_UPDATE=on`,
+and later installs keep it. `install --no-auto-update` removes it and the daily schedule.
+`big-spender update` runs the same check now. Logs: `journalctl --user -u big-spender-update` on
+Linux, `~/Library/Logs/big-spender.log` on macOS.
+
 ### Local only
 
 If you only want to see your own usage, skip the server. This installs the collector with no URL

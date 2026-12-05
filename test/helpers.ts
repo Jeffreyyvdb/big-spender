@@ -135,6 +135,8 @@ export function harness(
 			platform,
 			paths: resolvePaths(fullEnv, box.home),
 			collector: fileURLToPath(new URL('../src/collector.mjs', import.meta.url)),
+			updater: fileURLToPath(new URL('../src/update.mjs', import.meta.url)),
+			version: '1.2.3',
 			templatesDir: fileURLToPath(new URL('../templates', import.meta.url)),
 			prompter: () => prompter,
 			ctl,

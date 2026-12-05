@@ -15,12 +15,12 @@ export type Scheduler = {
 	findLegacy(): Promise<string[]>;
 	/** Removes schedules the site's usage-collector installed. Returns what it removed. */
 	removeLegacy(): Promise<string[]>;
-	/** Writes the schedule from the templates and enables it. */
-	install(node: string): Promise<void>;
+	/** Converges the schedule on the templates: the collector always, the daily updater iff `autoUpdate`. */
+	install(node: string, autoUpdate: boolean): Promise<void>;
 	uninstall(): Promise<void>;
 	/** Runs the collector once now. Some schedulers already do that when enabled. */
 	runNow(): Promise<void>;
-	describe: string;
+	describe(autoUpdate: boolean): string;
 };
 
 export type Ctl = (cmd: string, args: string[], opts?: { tolerate?: boolean }) => Promise<void>;
@@ -69,6 +69,12 @@ async function requireManager(ctl: Ctl) {
 /** XDG dirs set at install time, which the scheduled collector must see to use the same files. */
 type Xdg = [name: string, value: string][];
 
+/** The two scheduled jobs: the hourly collector, and the daily updater that `--auto-update` adds. */
+const JOBS = {
+	collector: { name: 'big-spender' },
+	updater: { name: 'big-spender-update' }
+};
+
 function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Scheduler {
 	const user = ['--user'];
 	const legacyFiles = ['usage-collector.service', 'usage-collector.timer'].map((f) =>
@@ -78,8 +84,16 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 		(await Promise.all(legacyFiles.map(async (f) => ((await exists(f)) ? f : null)))).filter(
 			(f): f is string => f !== null
 		);
+	const unitFiles = (name: string) => [`${name}.service`, `${name}.timer`];
+	const disable = (name: string) =>
+		ctl('systemctl', [...user, 'disable', '--now', `${name}.timer`], { tolerate: true });
+	const remove = async (name: string) => {
+		await disable(name);
+		for (const f of unitFiles(name)) await rm(join(paths.systemdDir, f), { force: true });
+	};
 	return {
-		describe: 'systemd user timer (hourly). Log: journalctl --user -u big-spender',
+		describe: (autoUpdate) =>
+			`systemd user timer (hourly${autoUpdate ? ', plus a daily update timer, big-spender-update' : ''}). Log: journalctl --user -u big-spender${autoUpdate ? ' -u big-spender-update' : ''}`,
 		check: () => requireManager(ctl),
 		findLegacy,
 		async removeLegacy() {
@@ -94,30 +108,31 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 			await ctl('systemctl', [...user, 'daemon-reload']);
 			return present;
 		},
-		async install(node) {
+		async install(node, autoUpdate) {
 			await mkdir(paths.systemdDir, { recursive: true });
-			await writeFile(
-				join(paths.systemdDir, 'big-spender.service'),
-				await render(templatesDir, 'big-spender.service', {
-					__NODE__: node,
-					__HOME__: paths.home,
-					__ENV_FILE__: paths.envFile,
-					'__ENVIRONMENT__\n': xdg.map(([k, v]) => `Environment="${k}=${v}"\n`).join('')
-				})
-			);
-			await copyFile(
-				join(templatesDir, 'big-spender.timer'),
-				join(paths.systemdDir, 'big-spender.timer')
-			);
+			const wanted = autoUpdate ? [JOBS.collector, JOBS.updater] : [JOBS.collector];
+			if (!autoUpdate) await remove(JOBS.updater.name);
+			for (const { name } of wanted) {
+				const [service, timer] = unitFiles(name);
+				await writeFile(
+					join(paths.systemdDir, service),
+					await render(templatesDir, service, {
+						__NODE__: node,
+						__HOME__: paths.home,
+						__ENV_FILE__: paths.envFile,
+						'__ENVIRONMENT__\n': xdg.map(([k, v]) => `Environment="${k}=${v}"\n`).join('')
+					})
+				);
+				await copyFile(join(templatesDir, timer), join(paths.systemdDir, timer));
+			}
 			await ctl('systemctl', [...user, 'daemon-reload']);
-			await ctl('systemctl', [...user, 'enable', '--now', 'big-spender.timer']);
+			// Never start the update service here: install may be running inside it.
+			for (const { name } of wanted) {
+				await ctl('systemctl', [...user, 'enable', '--now', `${name}.timer`]);
+			}
 		},
 		async uninstall() {
-			await ctl('systemctl', [...user, 'disable', '--now', 'big-spender.timer'], {
-				tolerate: true
-			});
-			await rm(join(paths.systemdDir, 'big-spender.service'), { force: true });
-			await rm(join(paths.systemdDir, 'big-spender.timer'), { force: true });
+			for (const { name } of Object.values(JOBS)) await remove(name);
 			await ctl('systemctl', [...user, 'daemon-reload']);
 		},
 		async runNow() {
@@ -127,11 +142,25 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 }
 
 function launchd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Scheduler {
-	const label = 'local.big-spender';
-	const plist = join(paths.launchAgentsDir, `${label}.plist`);
+	const label = (job: { name: string }) => `local.${job.name}`;
+	const plistPath = (job: { name: string }) => join(paths.launchAgentsDir, `${label(job)}.plist`);
 	const domain = `gui/${process.getuid?.() ?? 0}`;
 	const bootout = (name: string) =>
 		ctl('launchctl', ['bootout', `${domain}/${name}`], { tolerate: true });
+	const renderPlist = (job: { name: string }, node: string) =>
+		render(templatesDir, `${label(job)}.plist`, {
+			__NODE__: node,
+			__HOME__: paths.home,
+			'__ENVIRONMENT__\n': xdg.length
+				? `\t<key>EnvironmentVariables</key>\n\t<dict>\n${xdg
+						.map(([k, v]) => `\t\t<key>${k}</key>\n\t\t<string>${v}</string>\n`)
+						.join('')}\t</dict>\n`
+				: ''
+		});
+	const remove = async (job: { name: string }) => {
+		await bootout(label(job));
+		await rm(plistPath(job), { force: true });
+	};
 	const findLegacy = async () => {
 		const found: string[] = [];
 		const names = await readdir(paths.launchAgentsDir).catch(() => [] as string[]);
@@ -146,7 +175,8 @@ function launchd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 	};
 	return {
 		check: async () => {},
-		describe: `launchd agent (hourly + at login). Log: ${join(paths.logsDir, 'big-spender.log')}`,
+		describe: (autoUpdate) =>
+			`launchd agent (hourly + at login${autoUpdate ? ', plus a daily update at 12:00' : ''}). Log: ${join(paths.logsDir, 'big-spender.log')}`,
 		findLegacy,
 		async removeLegacy() {
 			const found = await findLegacy();
@@ -156,27 +186,26 @@ function launchd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 			}
 			return found;
 		},
-		async install(node) {
+		async install(node, autoUpdate) {
 			await mkdir(paths.launchAgentsDir, { recursive: true });
 			await mkdir(paths.logsDir, { recursive: true });
-			await writeFile(
-				plist,
-				await render(templatesDir, 'local.big-spender.plist', {
-					__NODE__: node,
-					__HOME__: paths.home,
-					'__ENVIRONMENT__\n': xdg.length
-						? `\t<key>EnvironmentVariables</key>\n\t<dict>\n${xdg
-								.map(([k, v]) => `\t\t<key>${k}</key>\n\t\t<string>${v}</string>\n`)
-								.join('')}\t</dict>\n`
-						: ''
-				})
-			);
-			await bootout(label);
-			await ctl('launchctl', ['bootstrap', domain, plist]);
+			const collector = await renderPlist(JOBS.collector, node);
+			await writeFile(plistPath(JOBS.collector), collector);
+			await bootout(label(JOBS.collector));
+			await ctl('launchctl', ['bootstrap', domain, plistPath(JOBS.collector)]);
+
+			if (!autoUpdate) return remove(JOBS.updater);
+			// Install may be running as a child of this very agent, and bootout would end it, so an
+			// agent that is already loaded with the same content is left alone.
+			const updater = await renderPlist(JOBS.updater, node);
+			const file = plistPath(JOBS.updater);
+			if ((await readFile(file, 'utf8').catch(() => undefined)) === updater) return;
+			await writeFile(file, updater);
+			await bootout(label(JOBS.updater));
+			await ctl('launchctl', ['bootstrap', domain, file]);
 		},
 		async uninstall() {
-			await bootout(label);
-			await rm(plist, { force: true });
+			for (const job of Object.values(JOBS)) await remove(job);
 		},
 		async runNow() {
 			// RunAtLoad already ran it when the agent was bootstrapped.
