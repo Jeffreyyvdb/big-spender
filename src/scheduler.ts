@@ -15,12 +15,14 @@ export type Scheduler = {
 	findLegacy(): Promise<string[]>;
 	/** Removes schedules the site's usage-collector installed. Returns what it removed. */
 	removeLegacy(): Promise<string[]>;
-	/** Writes the schedule from the templates and enables it. */
-	install(node: string): Promise<void>;
+	/** Converges the schedule on the templates: the collector always, the daily updater iff `autoUpdate`. */
+	install(node: string, autoUpdate: boolean): Promise<void>;
 	uninstall(): Promise<void>;
+	/** Whether the daily update job is installed. */
+	hasUpdater(): Promise<boolean>;
 	/** Runs the collector once now. Some schedulers already do that when enabled. */
 	runNow(): Promise<void>;
-	describe: string;
+	describe(autoUpdate: boolean): string;
 };
 
 export type Ctl = (cmd: string, args: string[], opts?: { tolerate?: boolean }) => Promise<void>;
@@ -69,6 +71,17 @@ async function requireManager(ctl: Ctl) {
 /** XDG dirs set at install time, which the scheduled collector must see to use the same files. */
 type Xdg = [name: string, value: string][];
 
+type Job = { name: string; env: Xdg };
+
+/**
+ * The two scheduled jobs: the hourly collector, and the daily updater that `--auto-update` adds.
+ * The updater's environment marks the install it starts, which a hand-run `big-spender update` does not.
+ */
+const JOBS: Record<'collector' | 'updater', Job> = {
+	collector: { name: 'big-spender', env: [] },
+	updater: { name: 'big-spender-update', env: [['BIG_SPENDER_UPDATING', '1']] }
+};
+
 function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Scheduler {
 	const user = ['--user'];
 	const legacyFiles = ['usage-collector.service', 'usage-collector.timer'].map((f) =>
@@ -78,8 +91,16 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 		(await Promise.all(legacyFiles.map(async (f) => ((await exists(f)) ? f : null)))).filter(
 			(f): f is string => f !== null
 		);
+	const unitFiles = (name: string) => [`${name}.service`, `${name}.timer`];
+	const disable = (name: string) =>
+		ctl('systemctl', [...user, 'disable', '--now', `${name}.timer`], { tolerate: true });
+	const remove = async (name: string) => {
+		await disable(name);
+		for (const f of unitFiles(name)) await rm(join(paths.systemdDir, f), { force: true });
+	};
 	return {
-		describe: 'systemd user timer (hourly). Log: journalctl --user -u big-spender',
+		describe: (autoUpdate) =>
+			`systemd user timer (hourly${autoUpdate ? ', plus a daily update timer, big-spender-update' : ''}). Log: journalctl --user -u big-spender${autoUpdate ? ' -u big-spender-update' : ''}`,
 		check: () => requireManager(ctl),
 		findLegacy,
 		async removeLegacy() {
@@ -94,30 +115,34 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 			await ctl('systemctl', [...user, 'daemon-reload']);
 			return present;
 		},
-		async install(node) {
+		async install(node, autoUpdate) {
 			await mkdir(paths.systemdDir, { recursive: true });
-			await writeFile(
-				join(paths.systemdDir, 'big-spender.service'),
-				await render(templatesDir, 'big-spender.service', {
-					__NODE__: node,
-					__HOME__: paths.home,
-					__ENV_FILE__: paths.envFile,
-					'__ENVIRONMENT__\n': xdg.map(([k, v]) => `Environment="${k}=${v}"\n`).join('')
-				})
-			);
-			await copyFile(
-				join(templatesDir, 'big-spender.timer'),
-				join(paths.systemdDir, 'big-spender.timer')
-			);
+			const wanted = autoUpdate ? [JOBS.collector, JOBS.updater] : [JOBS.collector];
+			if (!autoUpdate) await remove(JOBS.updater.name);
+			for (const { name, env } of wanted) {
+				const [service, timer] = unitFiles(name);
+				await writeFile(
+					join(paths.systemdDir, service),
+					await render(templatesDir, service, {
+						__NODE__: node,
+						__HOME__: paths.home,
+						__ENV_FILE__: paths.envFile,
+						'__ENVIRONMENT__\n': [...xdg, ...env]
+							.map(([k, v]) => `Environment="${k}=${v}"\n`)
+							.join('')
+					})
+				);
+				await copyFile(join(templatesDir, timer), join(paths.systemdDir, timer));
+			}
 			await ctl('systemctl', [...user, 'daemon-reload']);
-			await ctl('systemctl', [...user, 'enable', '--now', 'big-spender.timer']);
+			// Never start the update service here: install may be running inside it.
+			for (const { name } of wanted) {
+				await ctl('systemctl', [...user, 'enable', '--now', `${name}.timer`]);
+			}
 		},
+		hasUpdater: () => exists(join(paths.systemdDir, `${JOBS.updater.name}.timer`)),
 		async uninstall() {
-			await ctl('systemctl', [...user, 'disable', '--now', 'big-spender.timer'], {
-				tolerate: true
-			});
-			await rm(join(paths.systemdDir, 'big-spender.service'), { force: true });
-			await rm(join(paths.systemdDir, 'big-spender.timer'), { force: true });
+			for (const { name } of Object.values(JOBS)) await remove(name);
 			await ctl('systemctl', [...user, 'daemon-reload']);
 		},
 		async runNow() {
@@ -126,12 +151,34 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 	};
 }
 
-function launchd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Scheduler {
-	const label = 'local.big-spender';
-	const plist = join(paths.launchAgentsDir, `${label}.plist`);
+function launchd(
+	paths: Paths,
+	templatesDir: string,
+	ctl: Ctl,
+	xdg: Xdg,
+	fromUpdater: boolean
+): Scheduler {
+	const label = (job: { name: string }) => `local.${job.name}`;
+	const plistPath = (job: { name: string }) => join(paths.launchAgentsDir, `${label(job)}.plist`);
 	const domain = `gui/${process.getuid?.() ?? 0}`;
 	const bootout = (name: string) =>
 		ctl('launchctl', ['bootout', `${domain}/${name}`], { tolerate: true });
+	const renderPlist = (job: Job, node: string) => {
+		const env = [...xdg, ...job.env];
+		return render(templatesDir, `${label(job)}.plist`, {
+			__NODE__: node,
+			__HOME__: paths.home,
+			'__ENVIRONMENT__\n': env.length
+				? `\t<key>EnvironmentVariables</key>\n\t<dict>\n${env
+						.map(([k, v]) => `\t\t<key>${k}</key>\n\t\t<string>${v}</string>\n`)
+						.join('')}\t</dict>\n`
+				: ''
+		});
+	};
+	const remove = async (job: { name: string }) => {
+		await bootout(label(job));
+		await rm(plistPath(job), { force: true });
+	};
 	const findLegacy = async () => {
 		const found: string[] = [];
 		const names = await readdir(paths.launchAgentsDir).catch(() => [] as string[]);
@@ -146,7 +193,8 @@ function launchd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 	};
 	return {
 		check: async () => {},
-		describe: `launchd agent (hourly + at login). Log: ${join(paths.logsDir, 'big-spender.log')}`,
+		describe: (autoUpdate) =>
+			`launchd agent (hourly + at login${autoUpdate ? ', plus a daily update at 12:30' : ''}). Log: ${join(paths.logsDir, 'big-spender.log')}`,
 		findLegacy,
 		async removeLegacy() {
 			const found = await findLegacy();
@@ -156,27 +204,28 @@ function launchd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 			}
 			return found;
 		},
-		async install(node) {
+		async install(node, autoUpdate) {
 			await mkdir(paths.launchAgentsDir, { recursive: true });
 			await mkdir(paths.logsDir, { recursive: true });
-			await writeFile(
-				plist,
-				await render(templatesDir, 'local.big-spender.plist', {
-					__NODE__: node,
-					__HOME__: paths.home,
-					'__ENVIRONMENT__\n': xdg.length
-						? `\t<key>EnvironmentVariables</key>\n\t<dict>\n${xdg
-								.map(([k, v]) => `\t\t<key>${k}</key>\n\t\t<string>${v}</string>\n`)
-								.join('')}\t</dict>\n`
-						: ''
-				})
-			);
-			await bootout(label);
-			await ctl('launchctl', ['bootstrap', domain, plist]);
+			const collector = await renderPlist(JOBS.collector, node);
+			await writeFile(plistPath(JOBS.collector), collector);
+			await bootout(label(JOBS.collector));
+			await ctl('launchctl', ['bootstrap', domain, plistPath(JOBS.collector)]);
+
+			if (!autoUpdate) return remove(JOBS.updater);
+			// An install the update agent started leaves that agent alone unless its file changed:
+			// nothing would change, and the reload would end the run that started it.
+			const updater = await renderPlist(JOBS.updater, node);
+			const file = plistPath(JOBS.updater);
+			const current = await readFile(file, 'utf8').catch(() => undefined);
+			if (fromUpdater && current === updater) return;
+			await writeFile(file, updater);
+			await bootout(label(JOBS.updater));
+			await ctl('launchctl', ['bootstrap', domain, file]);
 		},
+		hasUpdater: () => exists(plistPath(JOBS.updater)),
 		async uninstall() {
-			await bootout(label);
-			await rm(plist, { force: true });
+			for (const job of Object.values(JOBS)) await remove(job);
 		},
 		async runNow() {
 			// RunAtLoad already ran it when the agent was bootstrapped.
@@ -196,7 +245,7 @@ export function pickScheduler(
 	);
 	const table: Partial<Record<NodeJS.Platform, () => Scheduler>> = {
 		linux: () => systemd(paths, templatesDir, ctl, xdg),
-		darwin: () => launchd(paths, templatesDir, ctl, xdg)
+		darwin: () => launchd(paths, templatesDir, ctl, xdg, env.BIG_SPENDER_UPDATING === '1')
 	};
 	const make = table[platform] ?? (env.BIG_SPENDER_SCHEDULER === 'none' ? table.linux : undefined);
 	if (!make)

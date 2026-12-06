@@ -27,6 +27,20 @@ const status: Command = {
 		})
 };
 
+const update: Command = {
+	summary: 'Install the newest release that is at least 3 days old.',
+	usage: `Usage: big-spender update
+
+Installs the newest big-spender release on npm that is at least 3 days old and newer than the
+installed one, by running \`npx big-spender@<version> install\`. Does nothing when this machine is
+current. \`big-spender install --auto-update\` runs this daily.`,
+	run: (_args, ctx) =>
+		new Promise((resolve) => {
+			const child = spawn(process.execPath, [ctx.updater], { env: ctx.env, stdio: 'inherit' });
+			child.on('close', (code) => resolve(code ?? 1));
+		})
+};
+
 export const commands: Record<string, Command> = {
 	install: {
 		summary: 'Schedule the collector on this machine and run it once.',
@@ -44,6 +58,7 @@ export const commands: Record<string, Command> = {
 		run: push
 	},
 	status,
+	update,
 	report: {
 		summary: 'Merge local snapshots and write report.html. Sends nothing.',
 		usage: REPORT_USAGE,

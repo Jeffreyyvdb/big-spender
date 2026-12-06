@@ -15,6 +15,9 @@ export type Paths = {
 	/** Where `install --local` collects snapshots and `report` keeps its history. */
 	localDir: string;
 	collector: string;
+	updater: string;
+	/** The package version `install` last copied here, read by the updater. */
+	versionFile: string;
 	systemdDir: string;
 	launchAgentsDir: string;
 	logsDir: string;
@@ -40,6 +43,8 @@ export function resolvePaths(env: NodeJS.ProcessEnv = process.env, home = homedi
 		shareDir,
 		localDir: join(shareDir, 'data'),
 		collector: join(shareDir, 'collector.mjs'),
+		updater: join(shareDir, 'update.mjs'),
+		versionFile: join(shareDir, 'version'),
 		systemdDir: join(config, 'systemd', 'user'),
 		launchAgentsDir: join(home, 'Library', 'LaunchAgents'),
 		logsDir: join(home, 'Library', 'Logs'),

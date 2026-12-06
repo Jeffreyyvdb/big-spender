@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolvePaths, type Paths } from './paths.ts';
 import type { Ctl } from './scheduler.ts';
@@ -10,6 +11,10 @@ export type Context = {
 	paths: Paths;
 	/** The collector bundled with this package. `install` copies it to `paths.collector`. */
 	collector: string;
+	/** The updater bundled with this package. `install` copies it to `paths.updater`. */
+	updater: string;
+	/** This package's version, which `install` records in `paths.versionFile`. */
+	version: string;
 	templatesDir: string;
 	prompter: () => Prompter;
 	/** Replaces systemctl and launchctl, so tests can watch and fail the calls. */
@@ -27,6 +32,8 @@ export function defaultContext(): Context {
 		platform: process.platform,
 		paths: resolvePaths(),
 		collector: fileURLToPath(new URL('./collector.mjs', import.meta.url)),
+		updater: fileURLToPath(new URL('./update.mjs', import.meta.url)),
+		version: JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
 		templatesDir: fileURLToPath(new URL('../templates', import.meta.url)),
 		prompter: () => (prompter ??= createPrompter()),
 		dispose: () => prompter?.close(),
