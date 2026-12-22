@@ -9,11 +9,11 @@ snapshot into that device's stored history, adds the devices together, and serve
 JSON and as a plain HTML page. You can also embed the server side in your own app and draw the
 numbers however you like.
 
-![A 30-day bar chart of daily AI coding cost, each bar stacked by machine (MacBook, VPS, Home agent), with a $3,148 total](docs/usage-card.png)
+![A usage card that says in four sentences what 30 days of AI coding cost, which agent and which machine took most of it, and on how many days a usage limit was hit, each with a small chart](docs/usage-card.png)
 
 The card above is on [jeffreyyvdb.com](https://jeffreyyvdb.com). The site mounts
-`big-spender/server` and draws its own chart from the summary, here 30 days of daily cost stacked
-by machine.
+`big-spender/server` and draws its own card from the summary. big-spender's own page opens with the
+same four sentences, and [`insights`](#insights) gives them to your app.
 
 Cursor keeps usage on its servers, so one machine can also read your Cursor account's usage from
 Cursor's API and send it as its own device. See [Cursor](#cursor).
@@ -338,6 +338,33 @@ Next.js route handler (`export const POST = (request: Request) => bs.ingest(requ
 The module also exports `summarize(snapshots, now, config)`, `summarizeLimits(snapshots, now)`, `limitHits(snapshots, now)`, the
 snapshot schema (`usageSnapshotSchema`, `limitWindowSchema`, `MAX_LIMIT_WINDOWS`), `resolveDevices`, `RANGES`, `PROVIDERS` and the types, for building your
 own storage or charts.
+
+### Insights
+
+`big-spender/insights` turns a range into what it says: the parts, the peak, the days a limit was hit,
+and a sentence for each. The page and `report.html` open with it, and you can draw it in your own
+style:
+
+```ts
+import { insights } from 'big-spender/insights';
+
+const summary = await bs.summary();
+const month = insights(summary.ranges['30d'], await bs.limits(), { voice: 'I' });
+
+month.sentences.agent; // { before: '', figure: '79%', after: ' of it was Claude Code.' }
+month.agents; // [{ name: 'Claude Code', color: '#d97757', cost: 3331.2 }, ...], costliest first
+month.points; // [{ start: '2026-11-23T00:00:00.000Z', cost: 224.9 }, ...], one per day
+month.limits; // [[], [], ['Codex', 'Antigravity'], ...], who hit a limit on each day
+```
+
+- `voice` is `'you'` ("You used") by default, or `'I'` for your own site.
+- `sentences.agent` and `sentences.machine` are null when the range has no cost.
+- `limits` and its sentence are null when you pass no limits, and for `all`, because limits only
+  reach back 90 days.
+- Agents that cost $10 or less in the range are summed as "Other", with the agents in `members`.
+
+The result is plain JSON. The module has no Node imports, so browser code can use it too. It also exports
+`AGENTS` (names and colours), `groupAgents`, `limitsForRange` and `limitWindowLabel`.
 
 ## Usage limits
 

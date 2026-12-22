@@ -1,3 +1,4 @@
+import { AGENTS, insights, limitWindowLabel, type InsightPart, type Sentence } from './insights.ts';
 import { RANGES, type UsageRange } from './schema.ts';
 import type { LimitsSummary } from './limits.ts';
 import type { RangeSummary, UsageSummary } from './summary.ts';
@@ -25,6 +26,11 @@ const LABELS: Record<UsageRange, string> = {
 	all: 'All time'
 };
 const TOP_MODELS = 8;
+// The agent colours are picked for a dark surface; these two are too light for a white card.
+const LIGHT_COLORS: Record<string, string> = {
+	[AGENTS.codex.color]: '#3d4440',
+	[AGENTS.mistral.color]: '#b87a00'
+};
 
 const STYLE = `
 :root { color-scheme: light dark; --bg: #fafaf7; --fg: #1b1f1c; --muted: #66706a; --card: #ffffff; --line: #dfe3dd; }
@@ -52,7 +58,64 @@ th { color: var(--muted); font-weight: 500; font-size: 0.85rem; }
 .days td, .days th { padding: 0.35rem 0.25rem; font-size: 0.8rem; text-align: center; }
 .days td:first-child, .days th:first-child { padding-right: 0.75rem; text-align: left; }
 .days .hit { color: #c0392b; font-weight: 600; }
+.answers { margin-top: 1.5rem; }
+.answers section + section { margin-top: 1.25rem; border-top: 1px solid var(--line); padding-top: 1.25rem; }
+.answers p { margin: 0 0 0.6rem; color: var(--fg); font-size: 1.05rem; text-wrap: pretty; }
+.strip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; height: 1.1rem; }
+.strip span { border-radius: 2px; background: var(--line); }
+.strip .hit { background: var(--fg); }
+.strip.spend { align-items: end; height: 4.5rem; }
+.strip.spend span { height: max(var(--h), var(--min, 0px)); background: var(--muted); }
+.strip.spend .peak { background: var(--fg); }
+.ends { display: flex; justify-content: space-between; margin-top: 0.3rem; color: var(--muted); font-size: 0.8rem; }
+.split { display: flex; gap: 2px; height: 0.75rem; }
+.split span { min-width: 3px; border-radius: 3px; background: var(--light); }
+.legend { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; margin: 0.5rem 0 0; padding: 0; list-style: none; color: var(--muted); font-size: 0.85rem; }
+.legend .swatch { background: var(--light); }
+@media (prefers-color-scheme: dark) {
+	.split span, .legend .swatch { background: var(--dark); }
+}
 `;
+
+const sentence = (s: Sentence) =>
+	`<p>${escapeHtml(s.before)}<strong>${escapeHtml(s.figure)}</strong>${escapeHtml(s.after)}</p>`;
+
+function splitBar(s: Sentence | null, parts: InsightPart[]): string {
+	if (!s) return '';
+	const colors = (p: InsightPart) =>
+		`--dark:${safeColor(p.color)};--light:${safeColor(LIGHT_COLORS[p.color] ?? p.color)}`;
+	const bar = parts.map((p) => `<span style="flex:${p.cost} 0 0;${colors(p)}"></span>`);
+	const legend = parts.map(
+		(p) =>
+			`<li><span class="swatch" style="${colors(p)}"></span>${escapeHtml(p.name)} ${usd(p.cost)}</li>`
+	);
+	return `<section>${sentence(s)}<div class="split" aria-hidden="true">${bar.join('')}</div><ul class="legend">${legend.join('')}</ul></section>`;
+}
+
+const dayLabel = (iso: string) =>
+	new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+
+/** The 30-day insights: a sentence each, with one small picture. Empty without usage. */
+function answers(r: RangeSummary, limits?: LimitsSummary): string {
+	const { points, peak, agents, machines, limits: limited, sentences } = insights(r, limits);
+	if (peak === null) return '';
+	const max = points[peak].cost;
+	const ends = `<div class="ends" aria-hidden="true"><span>${dayLabel(points[0].start)}</span><span>${dayLabel(points[points.length - 1].start)}</span></div>`;
+	const spend = points.map(
+		(p, i) =>
+			`<span${i === peak ? ' class="peak"' : ''} style="--h:${((p.cost / max) * 100).toFixed(1)}%${p.cost > 0 ? ';--min:1px' : ''}" title="${dayLabel(p.start)}: ${usd(p.cost)}"></span>`
+	);
+	const days = limited?.map((names, i) => {
+		const text = escapeHtml(names.join(', ') || 'no limit hit');
+		return `<span${names.length ? ' class="hit"' : ''} title="${dayLabel(points[i].start)}: ${text}"></span>`;
+	});
+	return `<div class="card answers">
+<section>${sentence(sentences.total)}<div class="strip spend" aria-hidden="true">${spend.join('')}</div>${ends}</section>
+${splitBar(sentences.agent, agents)}
+${splitBar(sentences.machine, machines)}
+${sentences.limits && days ? `<section>${sentence(sentences.limits)}<div class="strip" aria-hidden="true">${days.join('')}</div>${ends}</section>` : ''}
+</div>`;
+}
 
 function totalsCard(r: RangeSummary): string {
 	return `<section class="card"><h3>${LABELS[r.range]}</h3>
@@ -81,18 +144,11 @@ function modelsTable(r: RangeSummary): string {
 		.slice(0, TOP_MODELS)
 		.map(
 			(m) =>
-				`<tr><td>${escapeHtml(m.model)}</td><td>${escapeHtml(m.provider)}</td><td>${usd(m.cost)}</td><td>${percent(m.share)}</td><td>${tokens(m.tokens)}</td></tr>`
+				`<tr><td>${escapeHtml(m.model)}</td><td>${escapeHtml(AGENTS[m.provider].label)}</td><td>${usd(m.cost)}</td><td>${percent(m.share)}</td><td>${tokens(m.tokens)}</td></tr>`
 		);
 	return `<div class="scroll"><table><thead><tr><th>Model</th><th>Agent</th><th>Cost</th><th>Share</th><th>Tokens</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
 
-const WINDOW_LABELS: Record<string, string> = {
-	five_hour: '5-hour session',
-	seven_day: 'Weekly'
-};
-const windowLabel = (w: string) =>
-	WINDOW_LABELS[w] ??
-	(w.startsWith('seven_day_') ? `Weekly · ${w.slice(10)}` : w).replace(/_/g, ' ');
 const RECENT_DAYS = 14;
 
 function limitsSection(limits: LimitsSummary): string {
@@ -101,7 +157,7 @@ function limitsSection(limits: LimitsSummary): string {
 		return '<p class="empty">No usage limit windows recorded in the last 90 days.</p>';
 	const totals = rows.map(
 		({ provider, w }) =>
-			`<tr><td>${escapeHtml(provider)} · ${escapeHtml(windowLabel(w.window))}</td><td>${w.observed}</td><td>${w.hit}</td><td>${w.lockedHours.toFixed(1)}</td><td>${w.lastHit ?? '-'}</td></tr>`
+			`<tr><td>${escapeHtml(AGENTS[provider].label)} · ${escapeHtml(limitWindowLabel(w.window))}</td><td>${w.observed}</td><td>${w.hit}</td><td>${w.lockedHours.toFixed(1)}</td><td>${w.lastHit ?? '-'}</td></tr>`
 	);
 	const first = Date.parse(limits.to) - RECENT_DAYS * 86_400_000;
 	const heads = Array.from({ length: RECENT_DAYS }, (_, i) =>
@@ -111,7 +167,7 @@ function limitsSection(limits: LimitsSummary): string {
 		const cells = w.series.hits
 			.slice(-RECENT_DAYS)
 			.map((n) => (n ? `<td class="hit">${n}</td>` : '<td>·</td>'));
-		return `<tr><td>${escapeHtml(provider)} · ${escapeHtml(windowLabel(w.window))}</td>${cells.join('')}</tr>`;
+		return `<tr><td>${escapeHtml(AGENTS[provider].label)} · ${escapeHtml(limitWindowLabel(w.window))}</td>${cells.join('')}</tr>`;
 	});
 	return `<div class="scroll"><table><thead><tr><th>Window</th><th>Seen</th><th>Hit</th><th>Locked hours</th><th>Last hit</th></tr></thead><tbody>${totals.join('')}</tbody></table></div>
 <p class="sub">Hits per day, last ${RECENT_DAYS} days (UTC day of month)</p>
@@ -132,6 +188,7 @@ export function renderPage(summary: UsageSummary, limits?: LimitsSummary): strin
 <main>
 <h1>big-spender</h1>
 <p class="sub">What AI coding agents would cost at API prices, across all devices. Computed ${updated}.</p>
+${answers(summary.ranges['30d'], limits)}
 <div class="totals">${RANGES.map((range) => totalsCard(summary.ranges[range])).join('\n')}</div>
 <h2>Devices</h2>
 ${devicesTable(summary)}

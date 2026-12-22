@@ -225,7 +225,7 @@ test('GET /api/usage/limits answers JSON', async () => {
 			assert.equal(JSON.stringify(body).includes('"mac"'), false);
 			const page = await (await fetch(base)).text();
 			assert.match(page, /Usage limits/);
-			assert.match(page, /5-hour session/);
+			assert.match(page, /Claude Code · 5-hour/);
 		} finally {
 			server.closeAllConnections();
 			await new Promise((resolve) => server.close(resolve));
