@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { createBigSpender } from '../src/server/index.ts';
 import { createHttpServer, loadServeConfig } from '../src/serve.ts';
-import { snapshot, withTempDir } from './helpers.ts';
+import { row, snapshot, withTempDir } from './helpers.ts';
 
 const TOKEN = 'secret-token';
 
@@ -42,8 +42,11 @@ const ingest = (base: string, snap: unknown, token = TOKEN) =>
 test('ingest, JSON summary and HTML page over HTTP', async () => {
 	await withTempDir((dir) =>
 		withServer(dir, async (base) => {
-			assert.equal((await ingest(base, snapshot('mac'), 'nope')).status, 401);
-			const stored = await ingest(base, snapshot('mac'));
+			// The page's model table covers the last 30 days, so the usage has to be from today.
+			const now = new Date().toISOString();
+			const mac = { ...snapshot('mac', now), hourly: [row(now, 'claude-opus-5-5', 4)] };
+			assert.equal((await ingest(base, mac, 'nope')).status, 401);
+			const stored = await ingest(base, mac);
 			assert.equal(stored.status, 200);
 			assert.equal(((await stored.json()) as { result: string }).result, 'stored');
 
