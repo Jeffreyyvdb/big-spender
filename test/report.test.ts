@@ -113,6 +113,22 @@ test('report on a folder with no usage says how to start, and an env file sets t
 	});
 });
 
+test('report on a machine that sends to a server does not suggest switching it to local mode', async () => {
+	await withSandbox(async (box) => {
+		await mkdir(join(box.env.XDG_CONFIG_HOME, 'big-spender'), { recursive: true });
+		await writeFile(
+			join(box.env.XDG_CONFIG_HOME, 'big-spender', 'env'),
+			'BIG_SPENDER_INGEST_URL=https://usage.example.com/api/usage/ingest\nBIG_SPENDER_INGEST_TOKEN=secret\n'
+		);
+		const { ctx, err } = harness(box);
+		assert.equal(await main(['report'], ctx), 2);
+		const text = err.join('\n');
+		assert.match(text, /sends its usage to usage\.example\.com/);
+		assert.match(text, /big-spender status/);
+		assert.doesNotMatch(text, /install --device/);
+	});
+});
+
 test('report works on a plain server data dir that has no inbox', async () => {
 	await withSandbox(async (box) => {
 		const dir = join(box.home, 'data');
