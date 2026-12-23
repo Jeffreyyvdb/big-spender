@@ -33,10 +33,18 @@ const usd = (n: number) =>
 
 const names = (dir: string) => readdir(dir).catch(() => undefined);
 
-async function dataDir(ctx: Context, flag: string | undefined): Promise<string> {
-	if (flag) return resolve(flag);
-	const text = await readFile(ctx.paths.envFile, 'utf8').catch(() => '');
-	return resolve(setting(parseEnv(text), 'LOCAL_DIR') || ctx.paths.localDir);
+async function readEnv(ctx: Context): Promise<Record<string, string>> {
+	return parseEnv(await readFile(ctx.paths.envFile, 'utf8').catch(() => ''));
+}
+
+/** What to do when there is no usage. `install --local` would disconnect a server-mode machine. */
+function noUsageHint(vars: Record<string, string>): string {
+	const url = setting(vars, 'INGEST_URL');
+	if (!url || setting(vars, 'LOCAL_DIR')) {
+		return 'Run big-spender install --device <id> --local first, and give the collector an hour or run it once by hand';
+	}
+	const server = URL.canParse(url) ? new URL(url).host : 'a server';
+	return `This machine sends its usage to ${server} and keeps no local history. See its usage there, or run big-spender status for the last 24 hours`;
 }
 
 async function readSnapshot(file: string, deviceId: string) {
@@ -86,14 +94,13 @@ async function drain(dir: string, store: SnapshotStore, ctx: Context): Promise<n
 
 export async function report(args: string[], ctx: Context): Promise<number> {
 	const { values } = parseArgs({ args, options: { data: { type: 'string' } }, strict: true });
-	const dir = await dataDir(ctx, values.data);
+	const vars = await readEnv(ctx);
+	const dir = resolve(values.data || setting(vars, 'LOCAL_DIR') || ctx.paths.localDir);
 
 	const inbox = await names(join(dir, 'inbox'));
 	const stored = ((await names(dir)) ?? []).some((n) => n.endsWith('.json'));
 	if (!inbox && !stored) {
-		throw new UsageError(
-			`no usage found in ${dir}. Run big-spender install --device <id> --local first, and give the collector an hour or run it once by hand`
-		);
+		throw new UsageError(`no usage found in ${dir}. ${noUsageHint(vars)}`);
 	}
 
 	const store = fileStore(dir);
