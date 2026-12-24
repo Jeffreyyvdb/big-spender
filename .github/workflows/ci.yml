@@ -17,10 +17,13 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     strategy:
+      # Every shard reports, so one failure does not hide another.
+      fail-fast: false
       matrix:
         # The tests run .ts files directly (`node --test`), which needs Node 22.18+,
         # so Node 20 (still allowed by `engines`) is not in the matrix.
         node: ['22', '24']
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,5 +36,6 @@ jobs:
 
       - run: npm ci
       - run: npm run check
-      - run: npm test
+      # `npm test`, one third of the files per job.
+      - run: node --test --test-concurrency=4 --test-shard=${{ matrix.shard }}/3 test/*.test.ts
       - run: npm run build
