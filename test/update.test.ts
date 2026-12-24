@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, constants, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -208,3 +210,61 @@ test('the install it starts is marked as the update job only when the job starte
 		assert.equal(await readFile(seen, 'utf8'), 'unset\n1\n');
 	});
 });
+
+/** Runs the updater with a node that has no npx beside it, and an empty PATH. */
+async function updateWithoutNpx(box: Sandbox, bunx?: string) {
+	const bin = join(box.home, 'node-only');
+	await mkdir(bin, { recursive: true });
+	const node = join(bin, 'node');
+	await copyFile(process.execPath, node, constants.COPYFILE_FICLONE);
+	const seen = join(box.home, 'bunx-seen');
+	if (bunx) {
+		await mkdir(join(box.home, bunx, '..'), { recursive: true });
+		await writeFile(
+			join(box.home, bunx),
+			`#!${node}\nrequire('node:fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify([process.argv.slice(2), process.env.NPM_CONFIG_REGISTRY, process.env.npm_config_registry]));\n`
+		);
+		await chmod(join(box.home, bunx), 0o755);
+	}
+	return withRegistry(
+		() => ({ status: 200, body: packument([{ version: '0.2.0', ageDays: 5 }]) }),
+		async (registry) => {
+			const env = { ...box.env, PATH: '', BIG_SPENDER_REGISTRY: registry };
+			const result = await new Promise<{ code: unknown; stderr: string }>((resolve) =>
+				execFile(node, [UPDATER], { env }, (err, _stdout, stderr) =>
+					resolve({ code: err ? err.code : 0, stderr })
+				)
+			);
+			const call = await readFile(seen, 'utf8').then(JSON.parse, () => null);
+			return { ...result, call, registry };
+		}
+	);
+}
+
+for (const bunx of ['.bun/bin/bunx', '.local/share/mise/shims/bunx', 'node-only/bunx']) {
+	test(`without npx, the update runs ${bunx} against the checked registry`, async () => {
+		await withSandbox(async (box) => {
+			const r = await updateWithoutNpx(box, bunx);
+			assert.equal(r.code, 0, r.stderr);
+			assert.deepEqual(r.call, [
+				['big-spender@0.2.0', 'install'],
+				`${r.registry}/`,
+				`${r.registry}/`
+			]);
+		});
+	});
+}
+
+const systemBunx = ['/opt/homebrew/bin/bunx', '/usr/local/bin/bunx'].some((p) => existsSync(p));
+
+test(
+	'with neither npx nor bunx, the update says so and exits 1',
+	{ skip: systemBunx },
+	async () => {
+		await withSandbox(async (box) => {
+			const r = await updateWithoutNpx(box);
+			assert.equal(r.code, 1);
+			assert.match(r.stderr, /found neither npx nor bunx/);
+		});
+	}
+);

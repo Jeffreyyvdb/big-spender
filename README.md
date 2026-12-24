@@ -152,11 +152,12 @@ not reach every machine on the day it is published. A new collector can also be 
 `422` by a server you have not redeployed yet, and the delay leaves you time to do that. Deprecated
 releases and prereleases are skipped.
 
-An update is a full `npx big-spender@<version> install`, so npm checks the package's integrity
-as it does for any install. The setting lives in the env file as `BIG_SPENDER_AUTO_UPDATE=on`,
-and later installs keep it. `install --no-auto-update` removes it and the daily schedule.
-`big-spender update` runs the same check now. Logs: `journalctl --user -u big-spender-update` on
-Linux, `~/Library/Logs/big-spender.log` on macOS.
+An update is a full `npx big-spender@<version> install`, or `bunx` on a machine with bun and no npx,
+so the package's integrity is checked as for any install. The updater itself still runs on Node.
+The setting lives in the env file as `BIG_SPENDER_AUTO_UPDATE=on`, and later installs keep it.
+`install --no-auto-update` removes it and the daily schedule. `big-spender update` runs the same
+check now. Logs: `journalctl --user -u big-spender-update` on Linux,
+`~/Library/Logs/big-spender.log` on macOS.
 
 ### Local only
 
