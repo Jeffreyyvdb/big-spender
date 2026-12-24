@@ -14,7 +14,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ci:
+  # tsc gives the same result on every Node version, so this runs once.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+
+  test:
     runs-on: ubuntu-latest
     strategy:
       # Every shard reports, so one failure does not hide another.
@@ -32,10 +49,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
-          cache: npm
 
-      - run: npm ci
-      - run: npm run check
+      # The tests need only the runtime dependencies, not the ~300 dev packages.
+      # That is one small package, so there is no npm cache to restore.
+      - run: npm ci --omit=dev
       # `npm test`, one third of the files per job.
       - run: node --test --test-concurrency=4 --test-shard=${{ matrix.shard }}/3 test/*.test.ts
-      - run: npm run build
