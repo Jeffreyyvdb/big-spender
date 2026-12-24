@@ -16,7 +16,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: ci
     runs-on: ubuntu-latest
     permissions:
       contents: write # push the tag, create the GitHub Release
@@ -35,8 +39,6 @@ jobs:
           cache: npm
 
       - run: npm ci
-      - run: npm run check
-      - run: npm test
       - run: npm run build
 
       # No NPM_TOKEN: @semantic-release/npm exchanges the job's OIDC token for a
