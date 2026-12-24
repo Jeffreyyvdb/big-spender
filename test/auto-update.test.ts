@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { main } from '../src/cli.ts';
 import { parseEnv } from '../src/envfile.ts';
@@ -232,5 +232,15 @@ test('an uninstall that lands while the updater install runs is not undone', asy
 		assert.match(h.err.join('\n'), /auto-update was turned off/);
 		for (const u of units) assert.equal(await exists(join(p.units, u)), false, u);
 		for (const f of scripts) assert.equal(await readFile(f, 'utf8'), '// newer copy\n');
+	});
+});
+
+test('--auto-update does not warn about a missing npx when bun is installed', async () => {
+	await withSandbox(async (box) => {
+		const bin = join(box.home, '.bun', 'bin');
+		await mkdir(bin, { recursive: true });
+		await writeFile(join(bin, 'bunx'), '');
+		const h = await install(box, ['--auto-update']);
+		assert.doesNotMatch(h.err.join('\n'), /neither npx nor bunx/);
 	});
 });

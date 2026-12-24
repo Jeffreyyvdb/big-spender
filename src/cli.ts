@@ -32,8 +32,8 @@ const update: Command = {
 	usage: `Usage: big-spender update
 
 Installs the newest big-spender release on npm that is at least 3 days old and newer than the
-installed one, by running \`npx big-spender@<version> install\`. Does nothing when this machine is
-current. \`big-spender install --auto-update\` runs this daily.`,
+installed one, by running \`npx big-spender@<version> install\`, or \`bunx\` when there is no npx.
+Does nothing when this machine is current. \`big-spender install --auto-update\` runs this daily.`,
 	run: (_args, ctx) =>
 		new Promise((resolve) => {
 			const child = spawn(process.execPath, [ctx.updater], { env: ctx.env, stdio: 'inherit' });

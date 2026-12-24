@@ -48,7 +48,7 @@ function installedVersion() {
 	}
 }
 
-// npx is pointed at the same registry, so the version it installs is the one whose age was checked.
+// npx or bunx is pointed at the same registry, so it installs the version whose age was checked.
 const REGISTRY = (process.env.BIG_SPENDER_REGISTRY || 'https://registry.npmjs.org').replace(
 	/\/$/,
 	''
@@ -60,31 +60,48 @@ async function fetchPackument() {
 	return res.json();
 }
 
-function npxPath() {
-	if (process.env.BIG_SPENDER_NPX) return process.env.BIG_SPENDER_NPX;
-	const beside = join(dirname(process.execPath), 'npx');
-	return existsSync(beside) ? beside : 'npx';
+/**
+ * npx, or bunx on a machine that only has bun. The scheduler's PATH is short, so the usual bun dirs
+ * are searched too; keep BUN_DIRS in step with the copy in src/install.ts.
+ */
+function findRunner() {
+	if (process.env.BIG_SPENDER_NPX) return { bin: process.env.BIG_SPENDER_NPX, bun: false };
+	const onPath = [
+		dirname(process.execPath),
+		...(process.env.PATH ?? '').split(delimiter).filter(Boolean)
+	];
+	const find = (name, dirs) => dirs.map((dir) => join(dir, name)).find((bin) => existsSync(bin));
+	const npx = find('npx', onPath);
+	if (npx) return { bin: npx, bun: false };
+	const BUN_DIRS = ['.bun/bin', '.local/share/mise/shims'].map((dir) => join(homedir(), dir));
+	const bunx = find('bunx', [...onPath, ...BUN_DIRS, '/opt/homebrew/bin', '/usr/local/bin']);
+	return bunx ? { bin: bunx, bun: true } : null;
 }
 
 // Detached so a launchd bootout of this agent, which install does to rewrite it, cannot take the
 // install down with it.
 const runInstall = (version) =>
 	new Promise((resolve) => {
+		const runner = findRunner();
+		if (!runner) {
+			console.error('big-spender update: found neither npx nor bunx to run the install with');
+			resolve(1);
+			return;
+		}
 		const env = {
 			...process.env,
 			PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter)
 		};
-		const child = spawn(
-			npxPath(),
-			['-y', `--registry=${REGISTRY}/`, `big-spender@${version}`, 'install'],
-			{
-				env,
-				stdio: 'inherit',
-				detached: true
-			}
-		);
+		const args = [`big-spender@${version}`, 'install'];
+		if (runner.bun) {
+			// Older bunx has no --registry flag. These win over .npmrc and bunfig.toml.
+			env.NPM_CONFIG_REGISTRY = env.npm_config_registry = `${REGISTRY}/`;
+		} else {
+			args.unshift('-y', `--registry=${REGISTRY}/`);
+		}
+		const child = spawn(runner.bin, args, { env, stdio: 'inherit', detached: true });
 		child.on('error', (err) => {
-			console.error(`big-spender update: could not run npx: ${err.message}`);
+			console.error(`big-spender update: could not run ${runner.bin}: ${err.message}`);
 			resolve(1);
 		});
 		child.on('close', (code) => resolve(code ?? 1));

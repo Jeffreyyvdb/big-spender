@@ -48,6 +48,19 @@ async function copyAtomic(from: string, to: string) {
 	await rename(tmp, to);
 }
 
+/** Whether the daily update will find npx or bunx. Same places as findRunner in src/update.mjs. */
+async function hasUpdateRunner(node: string, home: string): Promise<boolean> {
+	const candidates = [
+		join(dirname(node), 'npx'),
+		join(dirname(node), 'bunx'),
+		join(home, '.bun', 'bin', 'bunx'),
+		join(home, '.local', 'share', 'mise', 'shims', 'bunx'),
+		'/opt/homebrew/bin/bunx',
+		'/usr/local/bin/bunx'
+	];
+	return (await Promise.all(candidates.map(exists))).includes(true);
+}
+
 /** The `node` on PATH if it is new enough (stable across upgrades), else the one running us. */
 function nodeForSchedule(ctx: Context): string {
 	for (const dir of (ctx.env.PATH ?? '').split(delimiter).filter(Boolean)) {
@@ -368,9 +381,9 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 	const versionTmp = `${paths.versionFile}.${process.pid}.tmp`;
 	await writeFile(versionTmp, `${ctx.version}\n`);
 	await rename(versionTmp, paths.versionFile);
-	if (autoUpdate && !(await exists(join(dirname(node), 'npx')))) {
+	if (autoUpdate && !(await hasUpdateRunner(node, paths.home))) {
 		ctx.err(
-			`warning: there is no npx next to ${node}, and the daily update runs npx, so it will fail unless npx is on the scheduler's PATH. Install npm for that node.`
+			`warning: found neither npx nor bunx next to ${node}, and no bunx in the usual bun folders. The daily update runs one of them, so it will fail unless one is on the scheduler's PATH. Install npm or bun.`
 		);
 	}
 
