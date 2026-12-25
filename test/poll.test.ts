@@ -1200,6 +1200,30 @@ test('two T3 profiles signed in to one Google account are polled once', async ()
 	});
 });
 
+test('the login beside a conversations folder in ANTIGRAVITY_DATA_DIR is polled', async () => {
+	await withSandbox(async (box) => {
+		const dir = join(box.home, 'ag');
+		const conversations = join(dir, 'conversations');
+		await mkdir(conversations, { recursive: true });
+		await writeFile(join(dir, 'antigravity-oauth-token'), agLogin());
+		// A data dir can itself be called conversations; its login is inside it.
+		const named = join(box.home, 'named', 'conversations');
+		await mkdir(join(named, 'conversations'), { recursive: true });
+		await writeFile(join(named, 'antigravity-oauth-token'), agLogin());
+		for (const dataDir of [dir, conversations, `${conversations}/`, named]) {
+			await withUsageApi(async (api, seen, url) => {
+				api.agDaily.body = { groups: [{ buckets: [agBucket('gemini-5h', '5h', 0.5, NEXT_HOUR)] }] };
+				const res = await collect(box, url, { ANTIGRAVITY_DATA_DIR: dataDir });
+				assert.equal(res.code, 0, res.stderr);
+				assert.deepEqual(seen.map((s) => s.path).sort(), ['/agDaily', '/agProd'], dataDir);
+				assert.deepEqual(windows(res.snap, 'antigravity'), [
+					['five_hour_gemini', iso(NEXT_HOUR), 50, false]
+				]);
+			});
+		}
+	});
+});
+
 test('an expired Antigravity login sends nothing and warns once', async () => {
 	await withSandbox(async (box) => {
 		await writeT3AntigravityLogin(box, agLogin({ expiry: iso(Date.now() - 1000) }));
