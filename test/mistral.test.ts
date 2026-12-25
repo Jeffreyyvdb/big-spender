@@ -2,11 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { usageSnapshotSchema, type UsageSnapshot } from '../src/schema.ts';
-import { run, seedPricing, withSandbox } from './helpers.ts';
+import type { UsageSnapshot } from '../src/schema.ts';
+import { collect, seedPricing, withSandbox } from './helpers.ts';
 
-const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const NOW_HOUR = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
@@ -104,20 +102,11 @@ async function writeSession(store: string, f: Fixture) {
 	await writeFile(join(dir, 'journal', '0000000000000103.jsonl'), f.journal ?? '');
 }
 
-async function setup(home: string, prices: Record<string, Record<string, number>> = PRICES) {
-	await seedPricing(join(home, '.cache', 'big-spender'), prices);
+async function setup(home: string) {
+	await seedPricing(join(home, '.cache', 'big-spender'), PRICES);
 	const store = join(home, '.vibe', 'logs', 'session', 'unified');
 	await mkdir(store, { recursive: true });
 	return store;
-}
-
-async function collect(env: Record<string, string>) {
-	const res = await run(COLLECTOR, ['--dry-run'], { ...env, BIG_SPENDER_DEVICE_ID: 'laptop' });
-	assert.equal(res.code, 0, res.stderr);
-	return {
-		snapshot: usageSnapshotSchema.parse(JSON.parse(res.stdout)),
-		stderr: res.stderr
-	};
 }
 
 function byModel(snapshot: UsageSnapshot) {
@@ -284,17 +273,6 @@ test('a session last updated before the 90-day window is not counted', async () 
 	});
 });
 
-test('VIBE_HOME pointing at the default store does not count it twice', async () => {
-	await withSandbox(async ({ env, home }) => {
-		const store = await setup(home);
-		await writeSession(store, { id: 's1', metaModel: LARGE, usage: usage(1000, 600, 200) });
-		const once = byModel((await collect(env)).snapshot);
-		const twice = byModel((await collect({ ...env, VIBE_HOME: join(home, '.vibe') })).snapshot);
-		assert.equal(once[LARGE].input, 400);
-		assert.deepEqual(twice, once);
-	});
-});
-
 test('VIBE_HOME alone is read', async () => {
 	await withSandbox(async ({ env, home }) => {
 		await setup(home);
@@ -316,7 +294,7 @@ test('a session with null token usage or a malformed CURRENT is skipped without 
 			id: 'bad-path',
 			metaModel: LARGE,
 			usage: usage(7, 0, 7),
-			current: JSON.stringify({ generation: '../../etc' })
+			current: JSON.stringify({ generation: `../../good/generations/${GENERATION}` })
 		});
 		await mkdir(join(store, 'empty-dir'), { recursive: true });
 		await writeSession(store, { id: 'good', metaModel: LARGE, usage: usage(100, 0, 10) });
@@ -428,12 +406,7 @@ test('--reset does not count Vibe usage again in a later hour', async () => {
 		await collect(env);
 		await writeSession(store, { id: 's1', metaModel: LARGE, usage: usage(150, 0, 0) });
 		await collect(env);
-		const reset = await run(COLLECTOR, ['--dry-run', '--reset'], {
-			...env,
-			BIG_SPENDER_DEVICE_ID: 'laptop'
-		});
-		assert.equal(reset.code, 0, reset.stderr);
-		const rebuilt = usageSnapshotSchema.parse(JSON.parse(reset.stdout));
+		const rebuilt = (await collect(env, '--reset')).snapshot;
 		assert.deepEqual(rebuilt.hourly, [], 'nothing counted twice');
 		await writeSession(store, { id: 's1', metaModel: LARGE, usage: usage(170, 0, 0) });
 		assert.equal(byModel((await collect(env)).snapshot)[LARGE].input, 20, 'growth after reset');

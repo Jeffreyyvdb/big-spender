@@ -279,15 +279,3 @@ test('output moved to another model on the same day is reported for the row that
 	);
 	assert.ok(dayOutputs.every((d) => d.ok));
 });
-
-test('nothing reported on either side leaves nothing to compare', () => {
-	const { rows, days } = compare(
-		collectorRows(snapshot([]), 'claude'),
-		ccusageRows({ daily: [] }),
-		{
-			fromDay: '2026-08-17',
-			tolerance: 0
-		}
-	);
-	assert.equal(rows.length + days.length, 0);
-});

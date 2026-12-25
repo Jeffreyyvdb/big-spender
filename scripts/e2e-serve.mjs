@@ -96,7 +96,7 @@ try {
 		env: collectorEnv(TOKEN),
 		maxBuffer: 64 * 1024 * 1024
 	});
-	const posted = /posted (\d+) rows \((\d+) bytes gzipped\): (.*)/.exec(pushed.stderr);
+	const posted = /posted (\d+) rows for "[^"]+" \((\d+) bytes gzipped\): (.*)/.exec(pushed.stderr);
 	assert.ok(posted, pushed.stderr);
 	console.log(`ok collector pushed ${posted[1]} rows (${posted[2]} bytes gzipped): ${posted[3]}`);
 

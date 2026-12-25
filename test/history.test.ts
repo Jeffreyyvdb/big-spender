@@ -2,25 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mergeSnapshots } from '../src/history.ts';
 import { MAX_ROWS, usageSnapshotSchema, type UsageRow, type UsageSnapshot } from '../src/schema.ts';
+import { row } from './helpers.ts';
 
 const DAY_MS = 86_400_000;
-
-function row(hour: string, model: string, cost: number, extra: Partial<UsageRow> = {}): UsageRow {
-	return {
-		hour,
-		provider: 'claude',
-		model,
-		sessions: 1,
-		inputTokens: 10,
-		cacheReadTokens: 1000,
-		cacheWrite5mTokens: 0,
-		cacheWrite1hTokens: 100,
-		outputTokens: 50,
-		costUsd: { input: 0, cacheRead: cost / 2, cacheWrite: cost / 4, output: cost / 4 },
-		cacheSavingsUsd: 1,
-		...extra
-	};
-}
 
 function snap(hourly: UsageRow[], extra: Partial<UsageSnapshot> = {}): UsageSnapshot {
 	return {

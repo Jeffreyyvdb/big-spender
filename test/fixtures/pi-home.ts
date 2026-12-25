@@ -4,20 +4,8 @@ import { fileURLToPath } from 'node:url';
 
 const DAY_MS = 86_400_000;
 
-type UsdPerToken = { input: number; output: number; cacheRead: number; cacheWrite: number };
 type Entry = Record<string, unknown>;
 
-const PRICES: Record<string, UsdPerToken> = {
-	'claude-sonnet-4-5': { input: 3e-6, output: 15e-6, cacheRead: 0.3e-6, cacheWrite: 3.75e-6 },
-	'gpt-5': { input: 1.25e-6, output: 10e-6, cacheRead: 0.125e-6, cacheWrite: 0 },
-	'anthropic/claude-sonnet-4.5': {
-		input: 3e-6,
-		output: 15e-6,
-		cacheRead: 0.3e-6,
-		cacheWrite: 3.75e-6
-	},
-	'qwen3:32b': { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
-};
 const PROVIDER: Record<string, string> = {
 	'claude-sonnet-4-5': 'anthropic',
 	'gpt-5': 'openai',
@@ -27,14 +15,7 @@ const PROVIDER: Record<string, string> = {
 
 export const SECRETS = ['SECRET-PROMPT', 'acme-api', 'side-project', '/home/dev', 'billing.ts'];
 
-function usage(model: string, [input, output, cacheRead, cacheWrite, cacheWrite1h = 0]: number[]) {
-	const p = PRICES[model];
-	const cost = {
-		input: input * p.input,
-		output: output * p.output,
-		cacheRead: cacheRead * p.cacheRead,
-		cacheWrite: (cacheWrite - cacheWrite1h) * p.cacheWrite + cacheWrite1h * p.input * 2
-	};
+function usage([input, output, cacheRead, cacheWrite, cacheWrite1h = 0]: number[]) {
 	return {
 		input,
 		output,
@@ -42,7 +23,7 @@ function usage(model: string, [input, output, cacheRead, cacheWrite, cacheWrite1
 		cacheWrite,
 		...(cacheWrite1h ? { cacheWrite1h } : {}),
 		totalTokens: input + output + cacheRead + cacheWrite,
-		cost: { ...cost, total: cost.input + cost.output + cost.cacheRead + cost.cacheWrite }
+		cost: { total: 0.01 }
 	};
 }
 
@@ -94,7 +75,7 @@ export function writePiHome(home: string, nowMs = Date.now()) {
 			api: 'messages',
 			provider: PROVIDER[model],
 			model,
-			usage: usage(model, tokens),
+			usage: usage(tokens),
 			stopReason: 'stop',
 			timestamp: Date.parse(ts),
 			...extra
@@ -208,7 +189,7 @@ export function writePiHome(home: string, nowMs = Date.now()) {
 			role: 'assistant',
 			provider: 'anthropic',
 			model: S,
-			usage: usage(S, [30, 410, 0, 6100])
+			usage: usage([30, 410, 0, 6100])
 		}
 	};
 	write(join(side, `${stamp(legacyStart)}_${legacyId}.jsonl`), [

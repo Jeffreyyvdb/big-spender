@@ -1,16 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { main } from '../src/cli.ts';
 import { pickScheduler, type Ctl } from '../src/scheduler.ts';
 import { harness, tree, withSandbox } from './helpers.ts';
-
-const exists = (path: string) =>
-	access(path).then(
-		() => true,
-		() => false
-	);
 
 /** A systemctl that records every call and fails the ones `failing` matches, even tolerated ones. */
 function fakeCtl(failing: (args: string[]) => boolean = () => false) {
@@ -43,7 +38,7 @@ test('systemd: legacy disable and stop run even with no unit files, and a missin
 		const noBus = fakeCtl(NO_BUS);
 		const stuck = pickScheduler(ctx.env, 'linux', ctx.paths, ctx.templatesDir, noBus.ctl);
 		await assert.rejects(stuck.removeLegacy(), /loginctl enable-linger/);
-		assert.equal(await exists(timer), true);
+		assert.equal(existsSync(timer), true);
 		assert.equal(noBus.calls.includes('--user daemon-reload'), false);
 	});
 });

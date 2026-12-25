@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { main } from '../src/cli.ts';
 import { parseEnv } from '../src/envfile.ts';
@@ -8,12 +9,6 @@ import type { Ctl } from '../src/scheduler.ts';
 import { harness, withSandbox, type Sandbox } from './helpers.ts';
 
 const URL_ = 'https://example.com/api/usage/ingest';
-
-const exists = (path: string) =>
-	access(path).then(
-		() => true,
-		() => false
-	);
 
 function recordingCtl() {
 	const calls: string[] = [];
@@ -42,8 +37,8 @@ test('install records its version and copies the updater, with or without auto-u
 		await install(box, [], { ctl });
 		const p = paths(box);
 		assert.equal(await readFile(join(p.share, 'version'), 'utf8'), '1.2.3\n');
-		assert.equal(await exists(join(p.share, 'update.mjs')), true);
-		assert.equal(await exists(join(p.units, 'big-spender-update.timer')), false);
+		assert.equal(existsSync(join(p.share, 'update.mjs')), true);
+		assert.equal(existsSync(join(p.units, 'big-spender-update.timer')), false);
 		assert.ok(calls.includes('systemctl --user disable --now big-spender-update.timer'));
 	});
 });
@@ -81,9 +76,9 @@ test('systemd: --auto-update sets the key and the update units, a plain rerun ke
 		await install(box, ['--no-auto-update'], { ctl: off.ctl });
 		assert.equal(parseEnv(await readFile(p.env, 'utf8')).BIG_SPENDER_AUTO_UPDATE, undefined);
 		assert.ok(off.calls.includes('systemctl --user disable --now big-spender-update.timer'));
-		assert.equal(await exists(join(p.units, 'big-spender-update.service')), false);
-		assert.equal(await exists(join(p.units, 'big-spender-update.timer')), false);
-		assert.equal(await exists(join(p.units, 'big-spender.timer')), true);
+		assert.equal(existsSync(join(p.units, 'big-spender-update.service')), false);
+		assert.equal(existsSync(join(p.units, 'big-spender-update.timer')), false);
+		assert.equal(existsSync(join(p.units, 'big-spender.timer')), true);
 	});
 });
 
@@ -101,15 +96,15 @@ test('uninstall removes both jobs on systemd and launchd', async () => {
 		await install(box, ['--auto-update']);
 		assert.equal(await main(['uninstall'], harness(box).ctx), 0);
 		for (const f of ['service', 'timer']) {
-			assert.equal(await exists(join(p.units, `big-spender-update.${f}`)), false);
-			assert.equal(await exists(join(p.units, `big-spender.${f}`)), false);
+			assert.equal(existsSync(join(p.units, `big-spender-update.${f}`)), false);
+			assert.equal(existsSync(join(p.units, `big-spender.${f}`)), false);
 		}
 
 		await install(box, ['--auto-update'], { platform: 'darwin' });
 		const { calls, ctl } = recordingCtl();
 		assert.equal(await main(['uninstall'], harness(box, { platform: 'darwin', ctl }).ctx), 0);
-		assert.equal(await exists(join(p.agents, 'local.big-spender-update.plist')), false);
-		assert.equal(await exists(join(p.agents, 'local.big-spender.plist')), false);
+		assert.equal(existsSync(join(p.agents, 'local.big-spender-update.plist')), false);
+		assert.equal(existsSync(join(p.agents, 'local.big-spender.plist')), false);
 		assert.ok(calls.some((c) => c.endsWith('/local.big-spender-update')));
 	});
 });
@@ -155,7 +150,7 @@ test('launchd: the update agent is reloaded only when its plist changes', async 
 
 		const off = recordingCtl();
 		await install(box, ['--no-auto-update'], { ...mac, ctl: off.ctl });
-		assert.equal(await exists(plist), false);
+		assert.equal(existsSync(plist), false);
 		assert.ok(off.calls.some((c) => c.endsWith('/local.big-spender-update')));
 	});
 });
@@ -168,8 +163,8 @@ test('an install the updater started stops when auto-update was turned off meanw
 		const h = harness(box, { env: { BIG_SPENDER_UPDATING: '1' } });
 		assert.equal(await main(['install'], h.ctx), 1);
 		assert.match(h.err.join('\n'), /auto-update was turned off/);
-		assert.equal(await exists(join(p.units, 'big-spender.timer')), false);
-		assert.equal(await exists(join(p.units, 'big-spender-update.timer')), false);
+		assert.equal(existsSync(join(p.units, 'big-spender.timer')), false);
+		assert.equal(existsSync(join(p.units, 'big-spender-update.timer')), false);
 	});
 });
 
@@ -230,17 +225,31 @@ test('an uninstall that lands while the updater install runs is not undone', asy
 		const h = harness(box, { ctl: uninstallMidway, env: { BIG_SPENDER_UPDATING: '1' } });
 		assert.equal(await main(['install'], h.ctx), 1);
 		assert.match(h.err.join('\n'), /auto-update was turned off/);
-		for (const u of units) assert.equal(await exists(join(p.units, u)), false, u);
+		for (const u of units) assert.equal(existsSync(join(p.units, u)), false, u);
 		for (const f of scripts) assert.equal(await readFile(f, 'utf8'), '// newer copy\n');
 	});
 });
 
-test('--auto-update does not warn about a missing npx when bun is installed', async () => {
-	await withSandbox(async (box) => {
-		const bin = join(box.home, '.bun', 'bin');
-		await mkdir(bin, { recursive: true });
-		await writeFile(join(bin, 'bunx'), '');
-		const h = await install(box, ['--auto-update']);
-		assert.doesNotMatch(h.err.join('\n'), /neither npx nor bunx/);
-	});
-});
+const systemBunx = ['/opt/homebrew/bin/bunx', '/usr/local/bin/bunx'].some((p) => existsSync(p));
+
+test(
+	'--auto-update warns when neither npx nor bunx is found, and not once bun is installed',
+	{ skip: systemBunx },
+	async () => {
+		await withSandbox(async (box) => {
+			// The node install picks has no npx beside it.
+			const nodeOnly = join(box.home, 'node-only');
+			await mkdir(nodeOnly);
+			await writeFile(join(nodeOnly, 'node'), '#!/bin/sh\necho 22\n', { mode: 0o755 });
+			const env = { PATH: nodeOnly };
+			const without = await install(box, ['--auto-update'], { env });
+			assert.match(without.err.join('\n'), /neither npx nor bunx/);
+
+			const bin = join(box.home, '.bun', 'bin');
+			await mkdir(bin, { recursive: true });
+			await writeFile(join(bin, 'bunx'), '');
+			const withBun = await install(box, ['--auto-update'], { env });
+			assert.doesNotMatch(withBun.err.join('\n'), /neither npx nor bunx/);
+		});
+	}
+);

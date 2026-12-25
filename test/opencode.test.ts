@@ -4,13 +4,11 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
 import { mergeSnapshots } from '../src/history.ts';
-import { usageSnapshotSchema, type UsageSnapshot } from '../src/schema.ts';
+import type { UsageSnapshot } from '../src/schema.ts';
 import { summarize } from '../src/summary.ts';
-import { run, withSandbox } from './helpers.ts';
+import { collect, seedPricing, withSandbox } from './helpers.ts';
 
-const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 const HOUR_MS = 3_600_000;
 const PROMPT = 'please refactor the secret billing module';
 
@@ -36,13 +34,8 @@ const tokens = (input: number, output: number, reasoning = 0, read = 0, write = 
 	cache: { read, write }
 });
 
-async function setup(home: string, models: Record<string, unknown>) {
-	const cache = join(home, '.cache', 'big-spender');
-	await mkdir(cache, { recursive: true });
-	await writeFile(
-		join(cache, 'litellm-prices.json'),
-		JSON.stringify({ fetchedAt: Date.now(), models })
-	);
+async function setup(home: string, models: Record<string, Record<string, number>>) {
+	await seedPricing(join(home, '.cache', 'big-spender'), models);
 	const dir = join(home, '.local', 'share', 'opencode');
 	await mkdir(dir, { recursive: true });
 	const db = new DatabaseSync(join(dir, 'opencode.db'));
@@ -68,7 +61,7 @@ function v1(
 		tokens: t,
 		path: { cwd: '/home/someone/secret-project' }
 	};
-	db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)').run(
+	db.prepare('INSERT OR REPLACE INTO message VALUES (?, ?, ?, ?, ?)').run(
 		id,
 		session,
 		ts,
@@ -109,16 +102,6 @@ function fork(db: DatabaseSync, id: string, parent: string, boundary: unknown, c
 		JSON.stringify(boundary),
 		created
 	);
-}
-
-async function collect(env: Record<string, string>) {
-	const res = await run(COLLECTOR, ['--dry-run'], { ...env, BIG_SPENDER_DEVICE_ID: 'laptop' });
-	assert.equal(res.code, 0, res.stderr);
-	return {
-		snapshot: usageSnapshotSchema.parse(JSON.parse(res.stdout)),
-		stdout: res.stdout,
-		stderr: res.stderr
-	};
 }
 
 function byModel(snapshot: UsageSnapshot) {
@@ -353,14 +336,7 @@ test('a second OpenCode run adds nothing, and a message rewritten since counts i
 		assert.deepEqual(byModel((await collect(env)).snapshot), first, 'second run');
 
 		// OpenCode rewrites a running message with each step's usage.
-		const data = {
-			role: 'assistant',
-			time: { created: ts },
-			modelID: 'glm-5.1',
-			providerID: 'zai',
-			tokens: { ...tokens(80, 40, 0, 900), total: 1020 }
-		};
-		db.prepare('UPDATE message SET data = ? WHERE id = ?').run(JSON.stringify(data), 'msg_a');
+		v1(db, 'msg_a', 'ses_1', ts, 'glm-5.1', 'zai', { ...tokens(80, 40, 0, 900), total: 1020 });
 		v1(db, 'msg_b', 'ses_1', ts, 'glm-5', 'zai', tokens(1, 1));
 		db.close();
 		const after = byModel((await collect(env)).snapshot);
@@ -392,15 +368,11 @@ test('OPENCODE_DATA_DIR replaces the default OpenCode dir', async () => {
 		});
 		assert.deepEqual(byModel(snapshot), { 'glm-5': [29, 0, 0, 29, 0] });
 		const fresh = join(home, 'fresh');
-		await mkdir(join(fresh, 'big-spender'), { recursive: true });
-		await writeFile(
-			join(fresh, 'big-spender', 'litellm-prices.json'),
-			JSON.stringify({ fetchedAt: Date.now(), models: {} })
-		);
+		await seedPricing(join(fresh, 'big-spender'));
 		const blank = await collect({
 			...env,
 			OPENCODE_DATA_DIR: ' , ',
-			XDG_CACHE_HOME: join(home, 'fresh')
+			XDG_CACHE_HOME: fresh
 		});
 		assert.deepEqual(byModel(blank.snapshot), {});
 	});
@@ -417,14 +389,7 @@ test('usage of a deleted OpenCode message keeps its price, and one rewritten to 
 		assert.deepEqual(byModel((await collect(env)).snapshot), { priced: [120, 0, 0, 7, 0.012] });
 
 		db.prepare('DELETE FROM message WHERE id = ?').run('msg_a');
-		const zero = {
-			role: 'assistant',
-			time: { created: ts },
-			modelID: 'priced',
-			providerID: 'zai',
-			tokens: tokens(0, 0)
-		};
-		db.prepare('UPDATE message SET data = ? WHERE id = ?').run(JSON.stringify(zero), 'msg_b');
+		v1(db, 'msg_b', 'ses_2', ts, 'priced', 'zai', tokens(0, 0));
 		db.close();
 		for (const pass of ['first run', 'second run']) {
 			assert.deepEqual(
@@ -470,19 +435,8 @@ test('the server drops usage and sessions of an OpenCode message rewritten to an
 		v1(db, 'msg_c', 'ses_3', ts, 'gpt-4o', 'openai', tokens(200, 0));
 		let stored = mergeSnapshots(undefined, (await collect(env)).snapshot).snapshot;
 
-		const rewrite = (id: string, model: string, upstream: string, t: Tokens) =>
-			db.prepare('UPDATE message SET data = ? WHERE id = ?').run(
-				JSON.stringify({
-					role: 'assistant',
-					time: { created: ts },
-					modelID: model,
-					providerID: upstream,
-					tokens: t
-				}),
-				id
-			);
-		rewrite('msg_a', 'glm-5.1', 'zai', tokens(80, 0));
-		rewrite('msg_b', 'gpt-4o', 'openai', tokens(0, 0));
+		v1(db, 'msg_a', 'ses_1', ts, 'glm-5.1', 'zai', tokens(80, 0));
+		v1(db, 'msg_b', 'ses_2', ts, 'gpt-4o', 'openai', tokens(0, 0));
 		db.close();
 		for (const pass of ['first run', 'second run']) {
 			const { snapshot } = await collect(env);

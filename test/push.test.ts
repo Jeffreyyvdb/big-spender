@@ -3,14 +3,19 @@ import { createHmac } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { main } from '../src/cli.ts';
-import { createBigSpender } from '../src/server/index.ts';
-import { createHttpServer } from '../src/serve.ts';
-import { harness, run, seedPricing, withSandbox, type Sandbox } from './helpers.ts';
+import {
+	harness,
+	run,
+	seedPricing,
+	withHttpServer,
+	withIngest,
+	withSandbox,
+	type Sandbox
+} from './helpers.ts';
 
 async function writeClaudeLog(box: Sandbox, model: string) {
 	const dir = join(box.home, '.claude', 'projects', 'p');
@@ -23,22 +28,6 @@ async function writeClaudeLog(box: Sandbox, model: string) {
 		message: { id: 'msg-1', model, usage: { input_tokens: 1000, output_tokens: 500 } }
 	};
 	await writeFile(join(dir, 'session.jsonl'), `${JSON.stringify(line)}\n`);
-}
-
-async function withIngestServer(box: Sandbox, fn: (url: string, dataDir: string) => Promise<void>) {
-	const dataDir = join(box.home, 'server-data');
-	const bs = createBigSpender({ dataDir, ingestToken: 'tok', devices: { devices: {} } });
-	const server = createHttpServer(bs);
-	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-	try {
-		await fn(
-			`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/usage/ingest`,
-			dataDir
-		);
-	} finally {
-		server.closeAllConnections();
-		await new Promise((resolve) => server.close(resolve));
-	}
 }
 
 test('push --dry-run shows the overview, keeps the JSON, and never asks for anything', async () => {
@@ -94,7 +83,7 @@ test('confirming sends the snapshot with a prompted URL and token, and stores ne
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
 		await writeClaudeLog(box, 'claude-test-model');
-		await withIngestServer(box, async (url, dataDir) => {
+		await withIngest(box, async (url, dataDir) => {
 			const { ctx, out, err, asked } = harness(box, { answers: ['y', url, 'tok'] });
 			assert.equal(await main(['push', 'laptop'], ctx), 0, err.join('\n'));
 			assert.deepEqual(asked.length, 3);
@@ -115,7 +104,7 @@ test('confirming sends the snapshot with a prompted URL and token, and stores ne
 test('a wrong token fails the push with the server status', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
-		await withIngestServer(box, async (url) => {
+		await withIngest(box, async (url) => {
 			const { ctx, err } = harness(box, {
 				answers: ['y'],
 				env: { BIG_SPENDER_INGEST_URL: url, BIG_SPENDER_INGEST_TOKEN: 'wrong' }
@@ -127,7 +116,7 @@ test('a wrong token fails the push with the server status', async () => {
 	});
 });
 
-test('the CLI entry point runs from source and from a symlink-free path', async () => {
+test('the CLI entry point runs from source and exits 2 without a known command', async () => {
 	await withSandbox(async (box) => {
 		const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 		const help = await run(cli, ['help'], box.env);
@@ -173,9 +162,8 @@ await import(${JSON.stringify(collector)});
 				res.end('{"ok":true,"stored":"laptop"}');
 			});
 		});
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
-			const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/usage/ingest`;
+		await withHttpServer(server, async (base) => {
+			const url = `${base}/api/usage/ingest`;
 			const { ctx, out, err } = harness(box, {
 				answers: ['y'],
 				env: { BIG_SPENDER_INGEST_URL: url, BIG_SPENDER_INGEST_TOKEN: 'tok-s5' }
@@ -201,17 +189,14 @@ await import(${JSON.stringify(collector)});
 			assert.match(printed, new RegExp(`posted 1 rows \\(${body.length} bytes gzipped\\)`));
 			assert.ok(printed.includes('{"ok":true,"stored":"laptop"}'), printed);
 			assert.doesNotMatch(printed, /tok-s5/);
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+		});
 	});
 });
 
 test('an empty answer falls back to the env file the collector reads, wherever it points', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
-		await withIngestServer(box, async (url, dataDir) => {
+		await withIngest(box, async (url, dataDir) => {
 			const custom = join(box.home, 'custom.env');
 			await writeFile(custom, `BIG_SPENDER_INGEST_URL=${url}\nBIG_SPENDER_INGEST_TOKEN=tok\n`, {
 				mode: 0o600
@@ -230,7 +215,7 @@ test('an empty answer falls back to the env file the collector reads, wherever i
 test('a token that cannot go in an HTTP header fails at once and is never printed', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
-		await withIngestServer(box, async (url, dataDir) => {
+		await withIngest(box, async (url, dataDir) => {
 			const { ctx, out, err } = harness(box, { answers: ['y', url, 'sekrit-1\rsekrit-2'] });
 			assert.equal(await main(['push', 'laptop'], ctx), 1);
 			const printed = [...out, ...err].join('\n');
@@ -251,72 +236,35 @@ test('an older server gets the limits without accounts, and one older still gets
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
 		await writeClaudeLog(box, 'claude-test-model');
-		const profile = join(
-			box.home,
-			'.t3',
-			'userdata',
-			'providers',
-			'antigravity',
-			'p1',
-			'antigravity-acp'
-		);
-		await mkdir(profile, { recursive: true });
-		const expiry = new Date(Date.now() + 3_600_000).toISOString();
-		await writeFile(
-			join(profile, 'antigravity-oauth-token'),
-			JSON.stringify({ token: { access_token: 'ag', expiry }, id_token_email: 'a@example.com' })
-		);
-		const resetTime = new Date(Date.now() + 3_600_000).toISOString();
-		const bodies: Record<string, unknown>[] = [];
-		const server = createServer(async (req, res) => {
-			res.setHeader('content-type', 'application/json');
-			if (req.url?.startsWith('/quota')) {
-				res.end(
-					JSON.stringify({
-						buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.5, resetTime }]
-					})
+		await writeAntigravityLogin(box);
+		await withQuotaAndIngest(
+			async (base, bodies) => {
+				const { ctx, err } = harness(box, {
+					answers: ['y'],
+					env: {
+						BIG_SPENDER_INGEST_URL: `${base}/ingest`,
+						BIG_SPENDER_INGEST_TOKEN: 'tok',
+						BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${base}/quota`,
+						BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${base}/quota`
+					}
+				});
+				assert.equal(await main(['push', 'laptop'], ctx), 0, err.join('\n'));
+				assert.equal(bodies.length, 3);
+				assert.equal(bodies[0].limits?.length, 1);
+				assert.equal('account' in (bodies[1].limits ?? [])[0], false);
+				assert.equal('limits' in bodies[2], false);
+				assert.match(
+					err.join('\n'),
+					/too old to tell accounts apart[\s\S]*too old to store limit data/
 				);
-				return;
-			}
-			const chunks: Buffer[] = [];
-			for await (const c of req) chunks.push(c as Buffer);
-			const body = JSON.parse(gunzipSync(Buffer.concat(chunks)).toString());
-			bodies.push(body);
-			const issue = !('limits' in body)
-				? null
-				: body.limits.some((w: object) => 'account' in w)
+			},
+			(body) => {
+				if (!body.limits) return null;
+				return body.limits.some((w) => 'account' in w)
 					? 'limits.0: Unrecognized key: "account"'
 					: '(root): Unrecognized key: "limits"';
-			res.statusCode = issue ? 422 : 200;
-			res.end(
-				JSON.stringify(issue ? { error: 'invalid snapshot', issues: [issue] } : { ok: true })
-			);
-		});
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
-			const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-			const { ctx, err } = harness(box, {
-				answers: ['y'],
-				env: {
-					BIG_SPENDER_INGEST_URL: `${base}/ingest`,
-					BIG_SPENDER_INGEST_TOKEN: 'tok',
-					BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${base}/quota`,
-					BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${base}/quota`
-				}
-			});
-			assert.equal(await main(['push', 'laptop'], ctx), 0, err.join('\n'));
-			assert.equal(bodies.length, 3);
-			assert.equal((bodies[0].limits as object[]).length, 1);
-			assert.deepEqual(Object.keys((bodies[1].limits as object[])[0]).includes('account'), false);
-			assert.equal('limits' in bodies[2], false);
-			assert.match(
-				err.join('\n'),
-				/too old to tell accounts apart[\s\S]*too old to store limit data/
-			);
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+			}
+		);
 	});
 });
 
@@ -324,64 +272,24 @@ test('a server that keeps refusing accounts fails the push after one retry', asy
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
 		await writeClaudeLog(box, 'claude-test-model');
-		const profile = join(
-			box.home,
-			'.t3',
-			'userdata',
-			'providers',
-			'antigravity',
-			'p1',
-			'antigravity-acp'
+		await writeAntigravityLogin(box);
+		await withQuotaAndIngest(
+			async (base, bodies) => {
+				const { ctx, err } = harness(box, {
+					answers: ['y'],
+					env: {
+						BIG_SPENDER_INGEST_URL: `${base}/ingest`,
+						BIG_SPENDER_INGEST_TOKEN: 'tok',
+						BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${base}/quota`,
+						BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${base}/quota`
+					}
+				});
+				assert.equal(await main(['push', 'laptop'], ctx), 1);
+				assert.equal(bodies.length, 2);
+				assert.match(err.join('\n'), /422/);
+			},
+			() => 'limits.0: Unrecognized key: "account"'
 		);
-		await mkdir(profile, { recursive: true });
-		const expiry = new Date(Date.now() + 3_600_000).toISOString();
-		await writeFile(
-			join(profile, 'antigravity-oauth-token'),
-			JSON.stringify({ token: { access_token: 'ag', expiry }, id_token_email: 'a@example.com' })
-		);
-		const resetTime = new Date(Date.now() + 3_600_000).toISOString();
-		const bodies: Record<string, unknown>[] = [];
-		const server = createServer(async (req, res) => {
-			res.setHeader('content-type', 'application/json');
-			if (req.url?.startsWith('/quota')) {
-				res.end(
-					JSON.stringify({
-						buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.5, resetTime }]
-					})
-				);
-				return;
-			}
-			const chunks: Buffer[] = [];
-			for await (const c of req) chunks.push(c as Buffer);
-			const body = JSON.parse(gunzipSync(Buffer.concat(chunks)).toString());
-			bodies.push(body);
-			res.statusCode = 422;
-			res.end(
-				JSON.stringify({
-					error: 'invalid snapshot',
-					issues: ['limits.0: Unrecognized key: "account"']
-				})
-			);
-		});
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
-			const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-			const { ctx, err } = harness(box, {
-				answers: ['y'],
-				env: {
-					BIG_SPENDER_INGEST_URL: `${base}/ingest`,
-					BIG_SPENDER_INGEST_TOKEN: 'tok',
-					BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${base}/quota`,
-					BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${base}/quota`
-				}
-			});
-			assert.equal(await main(['push', 'laptop'], ctx), 1);
-			assert.equal(bodies.length, 2);
-			assert.match(err.join('\n'), /422/);
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
 	});
 });
 
@@ -406,8 +314,10 @@ async function writeAntigravityLogin(box: Sandbox) {
 	);
 }
 
+/** `refuse` returns the issue the ingest endpoint answers 422 with, or null to accept. */
 async function withQuotaAndIngest(
-	fn: (base: string, bodies: { limits?: object[] }[]) => Promise<void>
+	fn: (base: string, bodies: { limits?: object[] }[]) => Promise<void>,
+	refuse: (body: { limits?: object[] }) => string | null = () => null
 ) {
 	const resetTime = new Date(Date.now() + 3_600_000).toISOString();
 	const bodies: { limits?: object[] }[] = [];
@@ -423,16 +333,15 @@ async function withQuotaAndIngest(
 		}
 		const chunks: Buffer[] = [];
 		for await (const c of req) chunks.push(c as Buffer);
-		bodies.push(JSON.parse(gunzipSync(Buffer.concat(chunks)).toString()));
-		res.end('{"ok":true}');
+		const body = JSON.parse(gunzipSync(Buffer.concat(chunks)).toString());
+		bodies.push(body);
+		const issue = refuse(body);
+		res.statusCode = issue ? 422 : 200;
+		res.end(JSON.stringify(issue ? { error: 'invalid snapshot', issues: [issue] } : { ok: true }));
 	});
-	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-	try {
-		await fn(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, bodies);
-	} finally {
-		server.closeAllConnections();
-		await new Promise((resolve) => server.close(resolve));
-	}
+	await withHttpServer(server, async (base) => {
+		await fn(base, bodies);
+	});
 }
 
 test('a token typed at the prompt that differs from the env file sends the limits without accounts', async () => {

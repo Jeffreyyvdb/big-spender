@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { PROVIDERS, usageSnapshotSchema } from '../src/schema.ts';
 import { snapshot } from './helpers.ts';
 
-const withCounts = (counts: Record<string, number>) => {
-	const { sessionCounts, ...rest } = snapshot('mac');
-	return { ...rest, sessionCounts: { '7d': counts, '30d': counts, '90d': counts } };
-};
+const withCounts = (counts: Record<string, number>) => ({
+	...snapshot('mac'),
+	sessionCounts: { '7d': counts, '30d': counts, '90d': counts }
+});
 const parses = (s: unknown) => usageSnapshotSchema.safeParse(s).success;
 
 test('session counts need claude and codex, and accept any other listed provider', () => {

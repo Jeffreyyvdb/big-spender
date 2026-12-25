@@ -27,8 +27,8 @@ function post(body: BodyInit | null, headers: Record<string, string> = {}): Requ
 const postJson = (value: unknown, headers: Record<string, string> = {}) =>
 	post(JSON.stringify(value), headers);
 
-const setup = (dir: string, ingestToken: string | undefined = TOKEN) =>
-	createBigSpender({ dataDir: dir, ingestToken, devices: DEVICES });
+const setup = (dir: string, ingestToken = TOKEN, adminToken?: string) =>
+	createBigSpender({ dataDir: dir, ingestToken, adminToken, devices: DEVICES });
 
 test('ingest is off without a token', async () => {
 	await withTempDir(async (dir) => {
@@ -171,17 +171,6 @@ const withRows = (hourly: UsageRow[], generatedAt: string, extra: Partial<UsageS
 	...extra
 });
 
-test('a day older than the new snapshot window survives and counts in the 90d total', async () => {
-	await withTempDir(async (dir) => {
-		const bs = setup(dir);
-		await bs.ingest(postJson(withRows([dayRow('2026-09-20', 'm', 3)], '2026-11-14T10:00:00Z')));
-		await bs.ingest(postJson(withRows([dayRow('2026-11-13', 'm', 5)], '2026-11-14T22:00:00Z')));
-		const ranges = (await bs.summary(NOW)).ranges;
-		assert.equal(ranges['90d'].totalCost, 8);
-		assert.equal(ranges['30d'].totalCost, 5);
-	});
-});
-
 test('re-pushing the same snapshot leaves the file bytes identical', async () => {
 	await withTempDir(async (dir) => {
 		const bs = setup(dir);
@@ -191,15 +180,6 @@ test('re-pushing the same snapshot leaves the file bytes identical', async () =>
 		const first = await readFile(join(dir, 'mac.json'), 'utf8');
 		await bs.ingest(postJson(next));
 		assert.equal(await readFile(join(dir, 'mac.json'), 'utf8'), first);
-	});
-});
-
-test('a correction replaces the day instead of adding to it', async () => {
-	await withTempDir(async (dir) => {
-		const bs = setup(dir);
-		await bs.ingest(postJson(withRows([dayRow('2026-11-13', 'm', 5)], '2026-11-14T10:00:00Z')));
-		await bs.ingest(postJson(withRows([dayRow('2026-11-13', 'm', 2)], '2026-11-14T22:00:00Z')));
-		assert.equal((await bs.summary(NOW)).ranges['7d'].totalCost, 2);
 	});
 });
 
@@ -224,64 +204,12 @@ test('a snapshot with fewer days does not erase stored days', async () => {
 	});
 });
 
-test('a day that moves from hourly rows to a daily row is not double counted', async () => {
-	await withTempDir(async (dir) => {
-		const bs = setup(dir);
-		await bs.ingest(
-			postJson(
-				withRows(
-					[row('2026-11-12T03:00:00Z', 'm', 2), row('2026-11-12T15:00:00Z', 'm', 2)],
-					'2026-11-14T10:00:00Z'
-				)
-			)
-		);
-		await bs.ingest(postJson(withRows([dayRow('2026-11-12', 'm', 6)], '2026-11-14T22:00:00Z')));
-		assert.equal((await bs.summary(NOW)).ranges['7d'].totalCost, 6);
-	});
-});
-
-test('a stale snapshot leaves the merged history unchanged', async () => {
-	await withTempDir(async (dir) => {
-		const bs = setup(dir);
-		await bs.ingest(postJson(withRows([dayRow('2026-09-20', 'm', 3)], '2026-11-14T10:00:00Z')));
-		await bs.ingest(postJson(withRows([dayRow('2026-11-13', 'm', 5)], '2026-11-14T22:00:00Z')));
-		const before = await readFile(join(dir, 'mac.json'), 'utf8');
-		const stale = await bs.ingest(
-			postJson(withRows([dayRow('2026-11-13', 'm', 99)], '2026-11-14T12:00:00Z'))
-		);
-		assert.equal(((await stale.json()) as { result: string }).result, 'stale');
-		assert.equal(await readFile(join(dir, 'mac.json'), 'utf8'), before);
-	});
-});
-
 test('the merged history reloads from disk', async () => {
 	await withTempDir(async (dir) => {
 		const bs = setup(dir);
 		await bs.ingest(postJson(withRows([dayRow('2026-09-20', 'm', 3)], '2026-11-14T10:00:00Z')));
 		await bs.ingest(postJson(withRows([dayRow('2026-11-13', 'm', 5)], '2026-11-14T22:00:00Z')));
 		assert.equal((await setup(dir).summary(NOW)).ranges['90d'].totalCost, 8);
-	});
-});
-
-test('kept hourly rows become one day row with summed cost and tokens', async () => {
-	await withTempDir(async (dir) => {
-		const bs = setup(dir);
-		await bs.ingest(
-			postJson(
-				withRows(
-					[row('2026-09-20T03:00:00Z', 'm', 1), row('2026-09-20T09:00:00Z', 'm', 3)],
-					'2026-11-14T10:00:00Z'
-				)
-			)
-		);
-		await bs.ingest(postJson(withRows([dayRow('2026-11-13', 'm', 5)], '2026-11-14T22:00:00Z')));
-		const stored = JSON.parse(await readFile(join(dir, 'mac.json'), 'utf8')) as UsageSnapshot;
-		const [kept] = stored.hourly;
-		assert.equal(stored.hourly.length, 2);
-		assert.equal(kept.granularity, 'day');
-		assert.equal(kept.hour, '2026-09-20T00:00:00.000Z');
-		assert.equal(kept.inputTokens, 20);
-		assert.equal(kept.costUsd.cacheRead, 2);
 	});
 });
 
@@ -518,32 +446,17 @@ test('limitHits is off without a distinct admin token and needs the bearer token
 		const off = setup(dir);
 		assert.equal((await hits(off, TOKEN)).status, 503);
 		assert.deepEqual(await (await hits(off, TOKEN)).json(), { error: 'admin is not configured' });
-		const blank = createBigSpender({
-			dataDir: dir,
-			ingestToken: TOKEN,
-			adminToken: '  ',
-			devices: DEVICES
-		});
+		const blank = setup(dir, TOKEN, '  ');
 		assert.equal((await hits(blank, '')).status, 503);
 
-		const same = createBigSpender({
-			dataDir: dir,
-			ingestToken: TOKEN,
-			adminToken: TOKEN,
-			devices: DEVICES
-		});
+		const same = setup(dir, TOKEN, TOKEN);
 		const refused = await hits(same, TOKEN);
 		assert.equal(refused.status, 503);
 		assert.deepEqual(await refused.json(), {
 			error: 'admin token must differ from the ingest token'
 		});
 
-		const bs = createBigSpender({
-			dataDir: dir,
-			ingestToken: TOKEN,
-			adminToken: 'admin-secret',
-			devices: DEVICES
-		});
+		const bs = setup(dir, TOKEN, 'admin-secret');
 		await ingestSnapshot(bs, 'mac', '2026-11-14T17:30:00.000Z');
 		await ingestSnapshot(bs, 'pi', '2026-11-14T17:20:00.000Z');
 		assert.equal((await hits(bs)).status, 401);

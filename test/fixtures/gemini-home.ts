@@ -11,11 +11,11 @@ export const SECRETS = ['SECRET-PROMPT', '/home/alice/acme', 'sess-json-a', 'pro
 
 const DAY_MS = 86_400_000;
 
-export function defaultBaseDay(nowMs = Date.now()) {
-	return new Date(Math.floor(nowMs / DAY_MS) * DAY_MS - 3 * DAY_MS).toISOString().slice(0, 10);
+export function defaultBaseDay() {
+	return new Date(Math.floor(Date.now() / DAY_MS) * DAY_MS - 3 * DAY_MS).toISOString().slice(0, 10);
 }
 
-const jsonl = (records: object[]) => records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+export const jsonl = (records: object[]) => records.map((r) => JSON.stringify(r)).join('\n') + '\n';
 
 /** Writes the fixture and returns its tmp dir. `baseDay` is YYYY-MM-DD. */
 export async function writeGeminiHome(home: string, baseDay = defaultBaseDay()) {

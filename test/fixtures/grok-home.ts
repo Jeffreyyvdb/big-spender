@@ -41,10 +41,9 @@ export async function writeGrokHome(root: string, nowMs = Date.now()) {
 
 	const s1 = '019fa1b1-0000-7000-8000-000000000001';
 	const s2 = '019fa1b1-0000-7000-8000-000000000002';
-	const enc = (p: string) => encodeURIComponent(p);
 	const files: Record<string, string> = {};
 
-	files[`sessions/${enc(PROJECT_DIR)}/${s1}/summary.json`] = JSON.stringify({
+	files[`sessions/${encodeURIComponent(PROJECT_DIR)}/${s1}/summary.json`] = JSON.stringify({
 		info: { id: s1, cwd: PROJECT_DIR },
 		current_model_id: 'grok-4.5-build',
 		title: PROMPT_TEXT
@@ -64,7 +63,7 @@ export async function writeGrokHome(root: string, nowMs = Date.now()) {
 			costUsdTicks: 185192000
 		})
 	});
-	files[`sessions/${enc(PROJECT_DIR)}/${s1}/updates.jsonl`] = [
+	files[`sessions/${encodeURIComponent(PROJECT_DIR)}/${s1}/updates.jsonl`] = [
 		JSON.stringify({
 			timestamp: Math.floor(at(3, 10, 15) / 1000),
 			params: {
@@ -175,9 +174,9 @@ export async function writeGrokHome(root: string, nowMs = Date.now()) {
 	].join('\n');
 
 	const other = '/home/dev/other';
-	const eventless = (reasoningTokens: number, ts = at(2, 14, 0)) =>
+	const eventless = (reasoningTokens: number) =>
 		turn({
-			ts,
+			ts: at(2, 14, 0),
 			session: s2,
 			usage: model('grok-4.5-build', {
 				inputTokens: 1000,
@@ -186,7 +185,7 @@ export async function writeGrokHome(root: string, nowMs = Date.now()) {
 				reasoningTokens
 			})
 		});
-	files[`sessions/${enc(other)}/${s2}/updates.jsonl`] = [
+	files[`sessions/${encodeURIComponent(other)}/${s2}/updates.jsonl`] = [
 		realTurn,
 		turn({
 			ts: at(2, 13, 0),
@@ -211,7 +210,7 @@ export async function writeGrokHome(root: string, nowMs = Date.now()) {
 		''
 	].join('\n');
 
-	files[`sessions/${enc(other)}/${s2}/events.jsonl`] =
+	files[`sessions/${encodeURIComponent(other)}/${s2}/events.jsonl`] =
 		realTurn.replace('evt-real', 'evt-events') + '\n';
 	files['sessions/proj/sess-bad/updates.jsonl'] = '\0\0\0not-jsonl\n{broken';
 	files['logs/unified.jsonl'] =
