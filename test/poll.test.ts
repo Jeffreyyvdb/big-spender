@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { mkdir, readdir, readFile, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
+import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -115,7 +116,7 @@ const claudeBody = () => ({
 });
 
 // These tests mostly wait for collectors they start, each with its own HOME and server.
-describe('poll', { concurrency: 4 }, () => {
+describe('poll', { concurrency: Math.min(4, availableParallelism()) }, () => {
 	test('Claude windows are polled, including model weeklies, and a hit is recorded only at 100%', async () => {
 		await withSandbox(async (box) => {
 			await writeClaudeLogin(box, validClaude());

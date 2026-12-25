@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -156,7 +157,7 @@ function collectorEnv(box: Sandbox, ingestUrl: string, cursorUrl: string, apiKey
 }
 
 // These tests mostly wait for collectors they start, each with its own HOME and server.
-describe('cursor', { concurrency: 4 }, () => {
+describe('cursor', { concurrency: Math.min(4, availableParallelism()) }, () => {
 	test('the first run backfills the Cursor history as its own device, later runs send 90 days', async () => {
 		const now = Date.now();
 		const old = Date.parse('2025-08-10T15:30:00Z');
