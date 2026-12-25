@@ -589,8 +589,9 @@ minus cache-read price). Copilot also tries `github_copilot/<model>`, and swaps 
 for a dash in Claude model names (`claude-opus-4.6` is priced as `claude-opus-4-6`).
 
 **Adding a provider.** Add an entry to `SOURCES` in `src/collector.mjs`, the provider id to
-`PROVIDERS` in `src/schema.ts`, a row to the table above, and a test with a fixture log. The entry
-says where the data lives, how it is read, and which LiteLLM keys price its models. Append-only JSONL
+`PROVIDERS` in `src/schema.ts`, its label and colour to `AGENTS` in `src/agents.ts`, a row to the
+table above, and a test with a fixture log. The `SOURCES` entry says where the data lives, how it is
+read, and which LiteLLM keys price its models. Append-only JSONL
 uses `jsonlReader`, which parses only new bytes. Other formats are read whole on every run and skip
 what they counted before through `state.seen`. A SQLite file opens with `openSqlite`, which skips the
 source with one warning on a Node without `node:sqlite`. If ccusage has a matching agent, add it to `AGENTS`
