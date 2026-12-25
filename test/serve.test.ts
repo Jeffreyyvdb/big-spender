@@ -193,3 +193,84 @@ test('GET /api/usage/limits/hits answers admin requests with device-level hits',
 		}
 	});
 });
+
+test('a body is built once per summary and limits, and again when either is replaced', async () => {
+	await withTempDir(async (dir) => {
+		const bs = createBigSpender({
+			dataDir: dir,
+			ingestToken: TOKEN,
+			devices: { devices: {}, unknownDevices: 'by-id' }
+		});
+		let reads = 0;
+		const counted = <T extends object>(value: T): T =>
+			new Proxy(value, {
+				get(target, key) {
+					// Awaiting the object looks for `then`; anything else is a body being built.
+					if (key !== 'then') reads++;
+					return Reflect.get(target, key);
+				}
+			});
+		let summary = counted({ ...(await bs.summary()), generatedAt: 'first' });
+		let limits = counted(await bs.limits());
+		const server = createHttpServer({
+			...bs,
+			summary: async () => summary,
+			limits: async () => limits
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		const load = async () => {
+			reads = 0;
+			const bodies: string[] = [];
+			for (const path of ['/', '/api/usage', '/api/usage/limits']) {
+				bodies.push(await (await fetch(base + path)).text());
+				await fetch(base + path, { method: 'HEAD' });
+			}
+			return bodies;
+		};
+		try {
+			const first = await load();
+			assert.match(first[0], /Computed first\./);
+			assert.ok(reads > 0);
+			assert.deepEqual(await load(), first);
+			assert.equal(reads, 0);
+
+			limits = counted({ ...limits, to: '2026-01-15T00:00:00.000Z' });
+			const second = await load();
+			assert.ok(reads > 0);
+			assert.equal(second[1], first[1]);
+			assert.match(second[2], /2026-01-15/);
+
+			summary = counted({ ...summary, generatedAt: 'second' });
+			const third = await load();
+			assert.match(third[0], /Computed second\./);
+			assert.match(third[1], /"generatedAt":"second"/);
+			assert.equal(third[2], second[2]);
+		} finally {
+			server.closeAllConnections();
+			await new Promise((resolve) => server.close(resolve));
+		}
+	});
+});
+
+test('an ingest shows up in the next page and JSON, and two servers never share a body', async () => {
+	await withTempDir((dir) =>
+		withTempDir((otherDir) =>
+			withServer(dir, (base) =>
+				withServer(otherDir, async (other) => {
+					const read = async (url: string) => (await fetch(url)).text();
+					const now = new Date().toISOString();
+					const hourly = [row(now, 'some-model', 4)];
+					assert.match(await read(base), /No devices have reported yet/);
+					await ingest(base, { ...snapshot('mac', now), hourly });
+					assert.match(await read(base), /\$4\.00/);
+					assert.match(await read(other), /No devices have reported yet/);
+					await ingest(base, { ...snapshot('laptop', now), hourly });
+					assert.match(await read(base), /\$8\.00/);
+					assert.match(await read(`${base}/api/usage`), /"laptop"/);
+					assert.doesNotMatch(await read(`${other}/api/usage`), /"laptop"/);
+				})
+			)
+		)
+	);
+});
