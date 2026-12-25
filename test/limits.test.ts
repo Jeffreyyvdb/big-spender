@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { mergeSnapshots } from '../src/history.ts';
-import { limitHits, mergeLimits } from '../src/limits.ts';
+import { limitHits, mergeLimits, summarizeLimits } from '../src/limits.ts';
 import {
 	MAX_LIMIT_WINDOWS,
 	usageSnapshotSchema,
@@ -499,4 +499,71 @@ test('merging again with reports already merged changes nothing, and one refusal
 		);
 		assert.equal(once.filter((w) => w.hitAt).length, 1);
 	}
+});
+
+test('a window without an account at equal distance joins the first account in sort order', () => {
+	const at = (t: string, extra: Partial<LimitWindow> = {}) =>
+		win({ hitAt: undefined, peakPercent: 10, resetsAt: `2026-11-14T${t}.000Z`, ...extra });
+	const joined = (reports: LimitWindow[]) => {
+		const merged = mergeLimits(reports);
+		assert.deepEqual(mergeLimits([...reports].reverse()), merged);
+		return merged.filter((w) => w.peakPercent === 90).map((w) => w.account ?? null);
+	};
+	const log = at('20:02:00', { peakPercent: 90 });
+	// Two accounts reset in the same minute, at different seconds.
+	assert.deepEqual(joined([at('20:02:05', { account: B }), at('20:02:50', { account: A }), log]), [
+		A
+	]);
+	// One before and one after: the account decides, not which side it is on.
+	assert.deepEqual(joined([at('20:01:00', { account: B }), at('20:03:00', { account: A }), log]), [
+		A
+	]);
+	assert.deepEqual(joined([at('20:00:00', { account: A }), at('20:04:00', { account: B }), log]), [
+		A
+	]);
+	// A nearer reset beats the first account.
+	assert.deepEqual(joined([at('20:00:00', { account: A }), at('20:03:00', { account: B }), log]), [
+		B
+	]);
+	// The slack is exactly two minutes, seconds aside.
+	assert.deepEqual(joined([at('20:04:59', { account: A }), log]), [A]);
+	assert.deepEqual(joined([at('20:05:00', { account: A }), log]), [null]);
+});
+
+test('merging and summarizing do work in proportion to the number of windows', () => {
+	// Counted, not timed: dates parsed plus array elements iterated (which includes spreads).
+	const workFor = (n: number) => {
+		const limits = Array.from({ length: n }, (_, i) =>
+			win({
+				...(i % 2 ? { account: A } : {}),
+				resetsAt: new Date(NOW - i * 600_000).toISOString(),
+				hitAt: undefined
+			})
+		);
+		const snapshots = [withLimits('mac', limits)];
+		const { parse } = Date;
+		const iterate = Array.prototype[Symbol.iterator];
+		let work = 0;
+		Date.parse = (s) => {
+			work++;
+			return parse(s);
+		};
+		Array.prototype[Symbol.iterator] = function* (this: unknown[]) {
+			for (let i = 0; i < this.length; i++) {
+				work++;
+				yield this[i];
+			}
+		} as typeof iterate;
+		try {
+			summarizeLimits(snapshots, NOW);
+		} finally {
+			Date.parse = parse;
+			Array.prototype[Symbol.iterator] = iterate;
+		}
+		return work;
+	};
+	const small = workFor(500);
+	const large = workFor(2_000);
+	// Four times the windows: 4x, a little more for sorting, 16x when quadratic.
+	assert.ok(large < small * 6, `${small} steps for 500 windows, ${large} for 2,000`);
 });
