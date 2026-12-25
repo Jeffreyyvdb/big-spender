@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -645,10 +645,10 @@ async function withHourly(fn: (h: Hourly) => Promise<void>, count = 1500) {
 				NODE_OPTIONS: `--import=data:text/javascript,Date.now=()=>${now}`
 			});
 			const posted = async (now: number, dir = join(box.home, 'data')): Promise<UsageSnapshot> => {
-				const file = `${new Date(now).toISOString().slice(0, 10)}.json.gz`;
-				return JSON.parse(
-					gunzipSync(await readFile(join(dir, 'inbox', 'cursor', file))).toString('utf8')
-				);
+				const day = join(dir, 'inbox', 'cursor', new Date(now).toISOString().slice(0, 10));
+				// Until a later run writes the day's own file, the first run's backfill is the newest.
+				const file = existsSync(`${day}.json.gz`) ? `${day}.json.gz` : `${day}-backfill.json.gz`;
+				return JSON.parse(gunzipSync(await readFile(file)).toString('utf8'));
 			};
 			const statePath = join(cacheDir, 'state.json');
 			let cold = 0;
@@ -730,6 +730,26 @@ test('an hourly run reads only the last days again and sends what a full read wo
 		ok(await runAt(nextDay));
 		assert.equal(requests[0].startDate, dayStart(nextDay) - 90 * DAY_MS);
 		assert.deepEqual(await posted(nextDay), await fullAt(nextDay));
+	});
+});
+
+test('in local mode a report after a later run on the same day still gets the backfilled history', async () => {
+	await withHourly(async ({ box, events, runAt }) => {
+		const old = T0 - 200 * DAY_MS;
+		events.push(event(old, 'old-model', { inputTokens: 5, totalCents: 100 }));
+		ok(await runAt(T0));
+		ok(await runAt(T0 + HOUR_MS));
+
+		const dir = join(box.home, 'data');
+		const { ctx, err } = harness(box);
+		assert.equal(await main(['report', '--data', dir], ctx), 0, err.join('\n'));
+		const merged = await stored(dir, 'cursor');
+		assert.equal(merged.generatedAt, new Date(T0 + HOUR_MS).toISOString());
+		assert.equal(merged.coverageStart, new Date(dayStart(old)).toISOString());
+		assert.equal(cost(merged.hourly.filter((r) => r.model === 'old-model')), 1);
+		assert.deepEqual(await readdir(join(dir, 'inbox', 'cursor')), [
+			`${new Date(T0).toISOString().slice(0, 10)}.json.gz`
+		]);
 	});
 });
 
