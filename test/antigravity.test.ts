@@ -2,9 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { mergeSnapshots } from '../src/history.ts';
-import { usageSnapshotSchema, type UsageSnapshot } from '../src/schema.ts';
+import type { UsageSnapshot } from '../src/schema.ts';
 import {
 	addGenerations,
 	buildAntigravityHome,
@@ -12,15 +12,13 @@ import {
 	createDatabase,
 	generationBlob,
 	openDatabase,
-	sqlite,
 	trajectory,
 	type Usage
 } from './antigravity-fixture.ts';
-import { run, seedPricing, withSandbox, type Sandbox } from './helpers.ts';
+import { writeGeminiHome } from './fixtures/gemini-home.ts';
+import { collect, seedPricing, withSandbox } from './helpers.ts';
 
-const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 const DAY_MS = 86_400_000;
-const skip = sqlite ? false : 'this Node has no node:sqlite (needs 22.13 or newer)';
 
 const PRICES = {
 	'gemini-2.5-pro': {
@@ -36,16 +34,6 @@ const PRICES = {
 	},
 	'gemini-3.6-flash': { input_cost_per_token: 7.5e-7, output_cost_per_token: 3.75e-6 }
 };
-
-async function collect({ env }: Sandbox, args: string[] = [], extra: Record<string, string> = {}) {
-	const res = await run(COLLECTOR, ['--dry-run', ...args], {
-		...env,
-		BIG_SPENDER_DEVICE_ID: 'laptop',
-		...extra
-	});
-	assert.equal(res.code, 0, res.stderr);
-	return { ...res, snapshot: usageSnapshotSchema.parse(JSON.parse(res.stdout)) };
-}
 
 type DayModel = {
 	input: number;
@@ -106,11 +94,11 @@ const FIXTURE_TOKENS = {
 	'2 gemini-internal-model': { input: 33, output: 11, cacheWrite: 0, cacheRead: 0 }
 };
 
-test('Antigravity usage is counted once per response, per day and model', { skip }, async () => {
+test('Antigravity usage is counted once per response, per day and model', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'), PRICES);
 		const { day0 } = buildAntigravityHome(box.home);
-		const { snapshot, stderr } = await collect(box);
+		const { snapshot, stderr } = await collect(box.env);
 
 		assert.deepEqual(tokens(byDayAndModel(snapshot, day0)), FIXTURE_TOKENS);
 		assert.deepEqual(snapshot.sessionCounts?.['7d'], {
@@ -125,79 +113,71 @@ test('Antigravity usage is counted once per response, per day and model', { skip
 	});
 });
 
-test(
-	'Antigravity cost uses the seeded prices, with reasoning billed as output',
-	{ skip },
-	async () => {
-		await withSandbox(async (box) => {
-			await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'), PRICES);
-			const { day0 } = buildAntigravityHome(box.home);
-			const { snapshot, stderr } = await collect(box);
-			const rows = byDayAndModel(snapshot, day0);
-			const near = (actual: number, expected: number, what: string) =>
-				assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual} is not ${expected}`);
+test('Antigravity cost uses the seeded prices, with reasoning billed as output', async () => {
+	await withSandbox(async (box) => {
+		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'), PRICES);
+		const { day0 } = buildAntigravityHome(box.home);
+		const { snapshot, stderr } = await collect(box.env);
+		const rows = byDayAndModel(snapshot, day0);
+		const near = (actual: number, expected: number, what: string) =>
+			assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual} is not ${expected}`);
 
-			near(rows['1 gemini-2.5-flash'].cost.output, (70 + 20) * 2.5e-6, 'output with reasoning');
-			near(rows['1 gemini-2.5-flash'].cost.input, 700 * 3e-7, 'input');
-			near(rows['1 gemini-2.5-flash'].cost.cacheRead, 300 * 3e-8, 'cache read');
-			near(rows['0 gemini-3.6-flash-high'].cost.input, 1000 * 7.5e-7, 'effort variant input');
-			near(rows['0 gemini-3.6-flash-high'].cost.output, 300 * 3.75e-6, 'effort variant output');
-			near(rows['2 gemini-2.5-pro'].cost.input, 250_000 * 2.5e-6, 'input above 200k');
-			near(rows['2 gemini-2.5-pro'].cost.output, 1000 * 1.5e-5, 'output above 200k');
-			assert.deepEqual(rows['2 gemini-3-pro'].cost, {
-				input: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				output: 0
-			});
-			assert.match(stderr, /no LiteLLM price for antigravity model "gemini-3-pro"/);
+		near(rows['1 gemini-2.5-flash'].cost.output, (70 + 20) * 2.5e-6, 'output with reasoning');
+		near(rows['1 gemini-2.5-flash'].cost.input, 700 * 3e-7, 'input');
+		near(rows['1 gemini-2.5-flash'].cost.cacheRead, 300 * 3e-8, 'cache read');
+		near(rows['0 gemini-3.6-flash-high'].cost.input, 1000 * 7.5e-7, 'effort variant input');
+		near(rows['0 gemini-3.6-flash-high'].cost.output, 300 * 3.75e-6, 'effort variant output');
+		near(rows['2 gemini-2.5-pro'].cost.input, 250_000 * 2.5e-6, 'input above 200k');
+		near(rows['2 gemini-2.5-pro'].cost.output, 1000 * 1.5e-5, 'output above 200k');
+		assert.deepEqual(rows['2 gemini-3-pro'].cost, {
+			input: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			output: 0
 		});
-	}
-);
+		assert.match(stderr, /no LiteLLM price for antigravity model "gemini-3-pro"/);
+	});
+});
 
-test(
-	'a second run adds nothing, and a response that grew adds only the difference',
-	{ skip },
-	async () => {
-		await withSandbox(async (box) => {
-			await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'), PRICES);
-			const { day0, at } = buildAntigravityHome(box.home);
-			const first = await collect(box);
-			const second = await collect(box);
-			assert.deepEqual(second.snapshot.hourly, first.snapshot.hourly);
-			assert.match(second.stderr, /skipping unreadable Antigravity database partial\.db: /);
+test('a second run adds nothing, and a response that grew adds only the difference', async () => {
+	await withSandbox(async (box) => {
+		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'), PRICES);
+		const { day0, at } = buildAntigravityHome(box.home);
+		const first = await collect(box.env);
+		const second = await collect(box.env);
+		assert.deepEqual(second.snapshot.hourly, first.snapshot.hourly);
+		assert.match(second.stderr, /skipping unreadable Antigravity database partial\.db: /);
 
-			const db = new sqlite!.DatabaseSync(conversation(box.home, 'main.db'));
-			addGenerations(db, [
-				[
-					20,
-					generationBlob({
-						model: 'gemini-3-pro',
-						use: {
-							input: 350,
-							totalOutput: 130,
-							visible: 100,
-							reasoning: 30,
-							responseId: 'response-2'
-						},
-						ts: at(2, 22)
-					})
-				]
-			]);
-			db.close();
+		const db = new DatabaseSync(conversation(box.home, 'main.db'));
+		addGenerations(db, [
+			[
+				20,
+				generationBlob({
+					model: 'gemini-3-pro',
+					use: {
+						input: 350,
+						totalOutput: 130,
+						visible: 100,
+						reasoning: 30,
+						responseId: 'response-2'
+					},
+					ts: at(2, 22)
+				})
+			]
+		]);
+		db.close();
 
-			const before = FIXTURE_TOKENS['0 gemini-3-pro'];
-			const grown = {
-				...FIXTURE_TOKENS,
-				'0 gemini-3-pro': { ...before, input: before.input + 50, output: before.output + 30 }
-			};
-			const third = await collect(box);
-			assert.deepEqual(tokens(byDayAndModel(third.snapshot, day0)), grown);
-			const recount = await collect(box, ['--reset']);
-			assert.deepEqual(recount.snapshot.hourly, third.snapshot.hourly);
-		});
-	}
-);
+		const before = FIXTURE_TOKENS['0 gemini-3-pro'];
+		const grown = {
+			...FIXTURE_TOKENS,
+			'0 gemini-3-pro': { ...before, input: before.input + 50, output: before.output + 30 }
+		};
+		const third = await collect(box.env);
+		assert.deepEqual(tokens(byDayAndModel(third.snapshot, day0)), grown);
+		const recount = await collect(box.env, '--reset');
+		assert.deepEqual(recount.snapshot.hourly, third.snapshot.hourly);
+	});
+});
 
 const DAY0 = Math.floor(Date.now() / DAY_MS) * DAY_MS - 3 * DAY_MS;
 const at = (day: number, hour: number) => DAY0 + day * DAY_MS + hour * 3_600_000;
@@ -223,16 +203,16 @@ async function converges(
 		let server: UsageSnapshot | undefined;
 		for (const step of steps) {
 			step(box.home);
-			const { snapshot } = await collect(box);
+			const { snapshot } = await collect(box.env);
 			server = mergeSnapshots(server, snapshot).snapshot;
 			hourly = snapshot.hourly;
 		}
 		assert.deepEqual(
-			(await collect(box)).snapshot.hourly,
+			(await collect(box.env)).snapshot.hourly,
 			hourly,
 			'an unchanged rerun adds nothing'
 		);
-		const fresh = await collect(box, ['--reset']);
+		const fresh = await collect(box.env, '--reset');
 		assert.deepEqual(
 			server?.hourly,
 			fresh.snapshot.hourly,
@@ -248,134 +228,114 @@ async function converges(
 	});
 }
 
-test(
-	'scenario 7: a retry without ids counts once per database, also for a same-named copy',
-	{ skip },
-	() =>
-		converges(
-			[
-				(home) => {
-					for (const root of ['.gemini/antigravity', '.gemini/antigravity-backup']) {
-						createDatabase(conversation(home, 'a.db', root), {
-							gens: [[1, pro({ ...plain(100, 10), responseId: 'R' }, at(1, 10), [plain(90, 4)])]]
-						});
-					}
+test('a retry without ids counts once per database, also for a same-named copy', () =>
+	converges(
+		[
+			(home) => {
+				for (const root of ['.gemini/antigravity', '.gemini/antigravity-backup']) {
+					createDatabase(conversation(home, 'a.db', root), {
+						gens: [[1, pro({ ...plain(100, 10), responseId: 'R' }, at(1, 10), [plain(90, 4)])]]
+					});
 				}
-			],
-			{ '1 gemini-3-pro': { input: 280, output: 18 } }
-		)
-);
+			}
+		],
+		{ '1 gemini-3-pro': { input: 280, output: 18 } }
+	));
 
-test(
-	'scenario 1a: a later copy that links two responses counted apart leaves one response',
-	{ skip },
-	() =>
-		converges(
-			[
-				(home) => {
-					createDatabase(conversation(home, 'a.db'), {
-						gens: [[1, pro({ ...plain(100, 10), responseId: 'R' }, at(1, 10))]]
-					});
-					createDatabase(conversation(home, 'b.db'), {
-						gens: [[1, pro({ ...plain(100, 10), providerMessageId: 'P' }, at(1, 10))]]
-					});
-				},
-				(home) =>
-					createDatabase(conversation(home, 'c.db'), {
-						gens: [
-							[1, pro({ ...plain(120, 10), responseId: 'R', providerMessageId: 'P' }, at(1, 10))]
+test('a later copy that links two responses counted apart leaves one response', () =>
+	converges(
+		[
+			(home) => {
+				createDatabase(conversation(home, 'a.db'), {
+					gens: [[1, pro({ ...plain(100, 10), responseId: 'R' }, at(1, 10))]]
+				});
+				createDatabase(conversation(home, 'b.db'), {
+					gens: [[1, pro({ ...plain(100, 10), providerMessageId: 'P' }, at(1, 10))]]
+				});
+			},
+			(home) =>
+				createDatabase(conversation(home, 'c.db'), {
+					gens: [
+						[1, pro({ ...plain(120, 10), responseId: 'R', providerMessageId: 'P' }, at(1, 10))]
+					]
+				})
+		],
+		{ '1 gemini-3-pro': { input: 120, output: 10 } }
+	));
+
+test('a later copy with its own timestamp moves the response to that day', () =>
+	converges(
+		[
+			(home) =>
+				createDatabase(conversation(home, 'a.db'), {
+					gens: [[1, pro({ ...plain(100, 10), responseId: 'R' })]],
+					trajectories: [trajectory(at(2, 5))]
+				}),
+			(home) =>
+				createDatabase(conversation(home, 'b.db'), {
+					gens: [[1, pro({ ...plain(100, 10), responseId: 'R' }, at(1, 5))]]
+				})
+		],
+		{ '1 gemini-3-pro': { input: 100, output: 10 } }
+	));
+
+test('a later copy that names the model moves the response off the placeholder', () =>
+	converges(
+		[
+			(home) =>
+				createDatabase(conversation(home, 'a.db'), {
+					gens: [
+						[
+							1,
+							generationBlob({
+								use: { ...plain(100, 10), modelId: 1499, responseId: 'R' },
+								ts: at(1, 10)
+							})
 						]
-					})
-			],
-			{ '1 gemini-3-pro': { input: 120, output: 10 } }
-		)
-);
-
-test(
-	'scenario 3b: a later copy with its own timestamp moves the response to that day',
-	{ skip },
-	() =>
-		converges(
-			[
-				(home) =>
-					createDatabase(conversation(home, 'a.db'), {
-						gens: [[1, pro({ ...plain(100, 10), responseId: 'R' })]],
-						trajectories: [trajectory(at(2, 5))]
-					}),
-				(home) =>
-					createDatabase(conversation(home, 'b.db'), {
-						gens: [[1, pro({ ...plain(100, 10), responseId: 'R' }, at(1, 5))]]
-					})
-			],
-			{ '1 gemini-3-pro': { input: 100, output: 10 } }
-		)
-);
-
-test(
-	'scenario 4b: a later copy that names the model moves the response off the placeholder',
-	{ skip },
-	() =>
-		converges(
-			[
-				(home) =>
-					createDatabase(conversation(home, 'a.db'), {
-						gens: [
-							[
-								1,
-								generationBlob({
-									use: { ...plain(100, 10), modelId: 1499, responseId: 'R' },
-									ts: at(1, 10)
-								})
-							]
+					]
+				}),
+			(home) =>
+				createDatabase(conversation(home, 'b.db'), {
+					gens: [
+						[
+							1,
+							generationBlob({
+								model: 'Gemini 3 Pro',
+								use: { ...plain(160, 10), responseId: 'R' },
+								ts: at(1, 10)
+							})
 						]
-					}),
-				(home) =>
-					createDatabase(conversation(home, 'b.db'), {
-						gens: [
-							[
-								1,
-								generationBlob({
-									model: 'Gemini 3 Pro',
-									use: { ...plain(160, 10), responseId: 'R' },
-									ts: at(1, 10)
-								})
-							]
-						]
-					})
-			],
-			{ '1 gemini-3-pro': { input: 160, output: 10 } }
-		)
-);
+					]
+				})
+		],
+		{ '1 gemini-3-pro': { input: 160, output: 10 } }
+	));
 
-test(
-	'scenario 8: a response dated by its file follows the file when it is written again',
-	{ skip },
-	() => {
-		const touch = (path: string, ms: number) => utimesSync(path, new Date(ms), new Date(ms));
-		return converges(
-			[
-				(home) => {
-					const path = conversation(home, 'a.db');
-					createDatabase(path, {
-						gens: [[1, pro({ input: 100, responseId: 'R' })]],
-						withStepsAndTrajectory: false
-					});
-					touch(path, at(1, 10));
-				},
-				(home) => {
-					const path = conversation(home, 'a.db');
-					const db = new sqlite!.DatabaseSync(path);
-					addGenerations(db, [[2, pro({ input: 5, responseId: 'S' }, at(2, 10))]]);
-					db.close();
-					touch(path, at(2, 10));
-				}
-			],
-			{ '2 gemini-3-pro': { input: 105, output: 0 } }
-		);
-	}
-);
+test('a response dated by its file follows the file when it is written again', () => {
+	const touch = (path: string, ms: number) => utimesSync(path, new Date(ms), new Date(ms));
+	return converges(
+		[
+			(home) => {
+				const path = conversation(home, 'a.db');
+				createDatabase(path, {
+					gens: [[1, pro({ input: 100, responseId: 'R' })]],
+					withStepsAndTrajectory: false
+				});
+				touch(path, at(1, 10));
+			},
+			(home) => {
+				const path = conversation(home, 'a.db');
+				const db = new DatabaseSync(path);
+				addGenerations(db, [[2, pro({ input: 5, responseId: 'S' }, at(2, 10))]]);
+				db.close();
+				touch(path, at(2, 10));
+			}
+		],
+		{ '2 gemini-3-pro': { input: 105, output: 0 } }
+	);
+});
 
-test('a database that changed only in its WAL file is read again', { skip }, async () => {
+test('a database that changed only in its WAL file is read again', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
 		const ts = Date.now() - DAY_MS;
@@ -387,7 +347,7 @@ test('a database that changed only in its WAL file is read again', { skip }, asy
 			db.exec('PRAGMA journal_mode = WAL');
 			db.exec('PRAGMA wal_autocheckpoint = 0');
 			addGenerations(db, [[2, call(10)]]);
-			const before = await collect(box);
+			const before = await collect(box.env);
 			assert.equal(before.snapshot.hourly[0].inputTokens, 11);
 
 			const main = statSync(path);
@@ -397,7 +357,7 @@ test('a database that changed only in its WAL file is read again', { skip }, asy
 				[main.size, main.mtimeMs],
 				'the write went to the WAL file only'
 			);
-			const after = await collect(box);
+			const after = await collect(box.env);
 			assert.equal(after.snapshot.hourly[0].inputTokens, 111);
 		} finally {
 			db.close();
@@ -405,7 +365,7 @@ test('a database that changed only in its WAL file is read again', { skip }, asy
 	});
 });
 
-test('nothing but numbers and a schema-safe model name leaves the machine', { skip }, async () => {
+test('nothing but numbers and a schema-safe model name leaves the machine', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
 		createDatabase(conversation(box.home, 'conv-7f3a9c.db'), {
@@ -435,7 +395,7 @@ test('nothing but numbers and a schema-safe model name leaves the machine', { sk
 			]
 		});
 		writeFileSync(conversation(box.home, 'broken.db'), 'not sqlite');
-		const { stdout, stderr, snapshot } = await collect(box);
+		const { stdout, stderr, snapshot } = await collect(box.env);
 
 		assert.deepEqual(snapshot.hourly.map((r) => [r.model, r.inputTokens, r.outputTokens]).sort(), [
 			['Secret-Model-Internal-Build-7', 5, 3],
@@ -465,7 +425,7 @@ test('nothing but numbers and a schema-safe model name leaves the machine', { sk
 	});
 });
 
-test('ANTIGRAVITY_DATA_DIR is read after the default roots', { skip }, async () => {
+test('ANTIGRAVITY_DATA_DIR is read after the default roots', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
 		const ts = Date.now() - DAY_MS;
@@ -486,7 +446,8 @@ test('ANTIGRAVITY_DATA_DIR is read after the default roots', { skip }, async () 
 		one(join(box.home, 'tilde', 'conversations', 'in-tilde.db'), 1000);
 		mkdirSync(join(box.home, 'missing'), { recursive: true });
 
-		const { snapshot } = await collect(box, [], {
+		const { snapshot } = await collect({
+			...box.env,
 			ANTIGRAVITY_DATA_DIR: `${dataRoot}, ${conversationDir},~/tilde,${join(box.home, 'missing')}`
 		});
 		assert.deepEqual(
@@ -496,7 +457,7 @@ test('ANTIGRAVITY_DATA_DIR is read after the default roots', { skip }, async () 
 	});
 });
 
-test('every T3 Code Antigravity profile is read, also under T3CODE_HOME', { skip }, async () => {
+test('every T3 Code Antigravity profile is read, also under T3CODE_HOME', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
 		const ts = Date.now() - DAY_MS;
@@ -520,21 +481,21 @@ test('every T3 Code Antigravity profile is read, also under T3CODE_HOME', { skip
 		const custom = join(box.home, 'custom-t3');
 		one(profile(custom, 'userdata', 'c'.repeat(64)), 1000);
 
-		const defaults = await collect(box);
+		const defaults = await collect(box.env);
 		assert.deepEqual(
 			defaults.snapshot.hourly.map((r) => r.inputTokens),
 			[111]
 		);
 		assert.doesNotMatch(defaults.stderr, /skipping unreadable/);
 
-		const withHome = await collect(box, [], { T3CODE_HOME: custom });
+		const withHome = await collect({ ...box.env, T3CODE_HOME: custom });
 		assert.deepEqual(
 			withHome.snapshot.hourly.map((r) => r.inputTokens),
 			[1111]
 		);
 
 		one(profile(join(box.home, 'tilde-t3'), 'userdata', 'd'.repeat(64)), 10_000);
-		const withTilde = await collect(box, [], { T3CODE_HOME: '~/tilde-t3' });
+		const withTilde = await collect({ ...box.env, T3CODE_HOME: '~/tilde-t3' });
 		assert.deepEqual(
 			withTilde.snapshot.hourly.map((r) => r.inputTokens),
 			[11_111]
@@ -542,51 +503,41 @@ test('every T3 Code Antigravity profile is read, also under T3CODE_HOME', { skip
 	});
 });
 
-test(
-	'a root in ANTIGRAVITY_DATA_DIR that links to a default root is read once',
-	{ skip },
-	async () => {
-		await withSandbox(async (box) => {
-			await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
-			createDatabase(conversation(box.home, 'a.db'), {
-				gens: [
-					[1, pro({ ...plain(100, 10), responseId: 'R' }, Date.now() - DAY_MS, [plain(50, 5)])]
-				]
-			});
-			const link = join(box.home, 'linked');
-			symlinkSync(join(box.home, '.gemini', 'antigravity'), link);
-
-			const { snapshot } = await collect(box, [], { ANTIGRAVITY_DATA_DIR: link });
-			assert.deepEqual(
-				snapshot.hourly.map((r) => [r.inputTokens, r.outputTokens]),
-				[[150, 15]]
-			);
+test('a root in ANTIGRAVITY_DATA_DIR that links to a default root is read once', async () => {
+	await withSandbox(async (box) => {
+		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
+		createDatabase(conversation(box.home, 'a.db'), {
+			gens: [[1, pro({ ...plain(100, 10), responseId: 'R' }, Date.now() - DAY_MS, [plain(50, 5)])]]
 		});
-	}
-);
+		const link = join(box.home, 'linked');
+		symlinkSync(join(box.home, '.gemini', 'antigravity'), link);
 
-test(
-	'a timestamp that cannot be a date falls back to the conversation time',
-	{ skip },
-	async () => {
-		await withSandbox(async (box) => {
-			await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
-			const msAsSeconds = Date.now() * 1000;
-			createDatabase(conversation(box.home, 'a.db'), {
-				gens: [[1, pro({ ...plain(100, 10), responseId: 'R' }, msAsSeconds)]],
-				trajectories: [trajectory(at(1, 5))]
-			});
+		const { snapshot } = await collect({ ...box.env, ANTIGRAVITY_DATA_DIR: link });
+		assert.deepEqual(
+			snapshot.hourly.map((r) => [r.inputTokens, r.outputTokens]),
+			[[150, 15]]
+		);
+	});
+});
 
-			const { snapshot } = await collect(box);
-			assert.deepEqual(
-				snapshot.hourly.map((r) => [r.hour, r.inputTokens]),
-				[[new Date(at(1, 5)).toISOString(), 100]]
-			);
+test('a timestamp that cannot be a date falls back to the conversation time', async () => {
+	await withSandbox(async (box) => {
+		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
+		const msAsSeconds = Date.now() * 1000;
+		createDatabase(conversation(box.home, 'a.db'), {
+			gens: [[1, pro({ ...plain(100, 10), responseId: 'R' }, msAsSeconds)]],
+			trajectories: [trajectory(at(1, 5))]
 		});
-	}
-);
 
-test('usage stored as TEXT instead of a BLOB is read byte for byte', { skip }, async () => {
+		const { snapshot } = await collect(box.env);
+		assert.deepEqual(
+			snapshot.hourly.map((r) => [r.hour, r.inputTokens]),
+			[[new Date(at(1, 5)).toISOString(), 100]]
+		);
+	});
+});
+
+test('usage stored as TEXT instead of a BLOB is read byte for byte', async () => {
 	await withSandbox(async (box) => {
 		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
 		const db = openDatabase(conversation(box.home, 'a.db'), {
@@ -596,7 +547,7 @@ test('usage stored as TEXT instead of a BLOB is read byte for byte', { skip }, a
 		assert.equal(db.prepare('SELECT typeof(data) AS t FROM gen_metadata').get()?.t, 'text');
 		db.close();
 
-		const { snapshot } = await collect(box);
+		const { snapshot } = await collect(box.env);
 		assert.deepEqual(
 			snapshot.hourly.map((r) => [r.inputTokens, r.outputTokens]),
 			[[500, 32]]
@@ -604,53 +555,47 @@ test('usage stored as TEXT instead of a BLOB is read byte for byte', { skip }, a
 	});
 });
 
-test(
-	'above a long-context tier, a missing cache price derives from the base input price',
-	{ skip },
-	async () => {
-		await withSandbox(async (box) => {
-			await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'), {
-				'gemini-3-pro': {
-					input_cost_per_token: 1e-6,
-					input_cost_per_token_above_200k_tokens: 2e-6,
-					output_cost_per_token: 1e-5
-				}
-			});
-			createDatabase(conversation(box.home, 'a.db'), {
-				gens: [
-					[
-						1,
-						pro(
-							{ ...plain(30_000, 600), cacheRead: 210_000, cacheWrite: 1_000, responseId: 'R' },
-							at(1, 5)
-						)
-					]
+test('above a long-context tier, a missing cache price derives from the base input price', async () => {
+	await withSandbox(async (box) => {
+		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'), {
+			'gemini-3-pro': {
+				input_cost_per_token: 1e-6,
+				input_cost_per_token_above_200k_tokens: 2e-6,
+				output_cost_per_token: 1e-5
+			}
+		});
+		createDatabase(conversation(box.home, 'a.db'), {
+			gens: [
+				[
+					1,
+					pro(
+						{ ...plain(30_000, 600), cacheRead: 210_000, cacheWrite: 1_000, responseId: 'R' },
+						at(1, 5)
+					)
 				]
-			});
-
-			const [row] = (await collect(box)).snapshot.hourly;
-			assert.deepEqual(row.costUsd, {
-				input: 0.06,
-				cacheRead: 0.021,
-				cacheWrite: 0.00125,
-				output: 0.006
-			});
+			]
 		});
-	}
-);
 
-test(
-	'without node:sqlite the collector warns once and still sends the other sources',
-	{ skip },
-	async () => {
-		await withSandbox(async (box) => {
-			await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
-			buildAntigravityHome(box.home);
-			const { snapshot, stderr } = await collect(box, [], {
-				NODE_OPTIONS: '--no-experimental-sqlite'
-			});
-			assert.deepEqual(snapshot.hourly, []);
-			assert.equal(stderr.match(/this runtime has no node:sqlite/g)?.length, 1);
+		const [row] = (await collect(box.env)).snapshot.hourly;
+		assert.deepEqual(row.costUsd, {
+			input: 0.06,
+			cacheRead: 0.021,
+			cacheWrite: 0.00125,
+			output: 0.006
 		});
-	}
-);
+	});
+});
+
+test('without node:sqlite the collector warns once and still sends the other sources', async () => {
+	await withSandbox(async (box) => {
+		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
+		buildAntigravityHome(box.home);
+		await writeGeminiHome(box.home);
+		const { snapshot, stderr } = await collect({
+			...box.env,
+			NODE_OPTIONS: '--no-experimental-sqlite'
+		});
+		assert.deepEqual([...new Set(snapshot.hourly.map((r) => r.provider))], ['gemini']);
+		assert.equal(stderr.match(/this runtime has no node:sqlite/g)?.length, 1);
+	});
+});

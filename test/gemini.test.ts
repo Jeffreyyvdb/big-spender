@@ -2,12 +2,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, readFile, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { usageSnapshotSchema, type UsageSnapshot } from '../src/schema.ts';
-import { run, withSandbox } from './helpers.ts';
-import { SECRETS, defaultBaseDay, writeGeminiHome } from './fixtures/gemini-home.ts';
-
-const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
+import type { UsageSnapshot } from '../src/schema.ts';
+import {
+	assertUsage,
+	byDayAndModel,
+	collect,
+	seedPricing,
+	withSandbox,
+	type ExpectedDay
+} from './helpers.ts';
+import { SECRETS, defaultBaseDay, jsonl, writeGeminiHome } from './fixtures/gemini-home.ts';
 
 // LiteLLM's entries, as pinned by ccusage 20.0.51.
 const PRICES = {
@@ -31,48 +35,13 @@ const PRICES = {
 	}
 };
 
-type Day = { input: number; cacheRead: number; output: number; cost: number };
-
-function byDayAndModel(snapshot: UsageSnapshot): Record<string, Day> {
-	const out: Record<string, Day> = {};
-	for (const r of snapshot.hourly) {
-		assert.equal(r.provider, 'gemini');
-		assert.equal(r.cacheWrite5mTokens + r.cacheWrite1hTokens, 0);
-		const d = (out[`${r.hour.slice(0, 10)} ${r.model}`] ??= {
-			input: 0,
-			cacheRead: 0,
-			output: 0,
-			cost: 0
-		});
-		d.input += r.inputTokens;
-		d.cacheRead += r.cacheReadTokens;
-		d.output += r.outputTokens;
-		d.cost += r.costUsd.input + r.costUsd.cacheRead + r.costUsd.cacheWrite + r.costUsd.output;
-	}
-	return out;
-}
-
-const COST_TOLERANCE_USD = 1e-5;
-
-function assertUsage(actual: Record<string, Day>, expected: Record<string, Day>) {
-	assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort());
-	for (const [key, { cost: expectedCost, ...expectedTokens }] of Object.entries(expected)) {
-		const { cost, ...tokens } = actual[key];
-		assert.deepEqual(tokens, expectedTokens, key);
-		assert.ok(
-			Math.abs(cost - expectedCost) < COST_TOLERANCE_USD,
-			`${key}: cost ${cost} vs ${expectedCost}`
-		);
-	}
-}
-
 const DAY_MS = 86_400_000;
 const BASE = defaultBaseDay();
 const NEXT = new Date(Date.parse(BASE) + DAY_MS).toISOString().slice(0, 10);
 
 // ccusage's tokens for the fixture, with reasoning added to output as both tools bill it. Cost is
 // LiteLLM's; ccusage prices gemini-2.5-flash at half of it (see the README).
-const EXPECTED: Record<string, Day> = {
+const EXPECTED: Record<string, ExpectedDay> = {
 	[`${BASE} gemini-2.5-pro`]: { input: 258000, cacheRead: 10000, output: 3150, cost: 0.67525 },
 	[`${BASE} gemini-2.5-flash`]: { input: 5020, cacheRead: 1000, output: 100, cost: 0.001786 },
 	[`${BASE} gemini-3-flash-preview`]: {
@@ -86,15 +55,12 @@ const EXPECTED: Record<string, Day> = {
 	[`${NEXT} unknown`]: { input: 100, cacheRead: 0, output: 10, cost: 0 }
 };
 
-const jsonl = (records: object[]) => records.map((r) => JSON.stringify(r)).join('\n') + '\n';
-
 const sum = (s: UsageSnapshot, f: (r: UsageSnapshot['hourly'][number]) => number) =>
 	s.hourly.reduce((n, r) => n + f(r), 0);
 const tokens = (s: UsageSnapshot) =>
 	sum(s, (r) => r.inputTokens + r.cacheReadTokens + r.outputTokens);
 
 type Box = {
-	env: Record<string, string>;
 	home: string;
 	tmp: string;
 	collect: (
@@ -104,31 +70,16 @@ type Box = {
 
 async function geminiSandbox(fn: (box: Box) => Promise<void>) {
 	await withSandbox(async ({ env, home }) => {
-		const cache = join(env.XDG_CACHE_HOME, 'big-spender');
-		await mkdir(cache, { recursive: true });
-		await writeFile(
-			join(cache, 'litellm-prices.json'),
-			JSON.stringify({ fetchedAt: Date.now(), models: PRICES })
-		);
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'), PRICES);
 		const tmp = await writeGeminiHome(home, BASE);
-		const collect = async (extraEnv: Record<string, string> = {}) => {
-			const res = await run(COLLECTOR, ['--dry-run'], {
-				...env,
-				BIG_SPENDER_DEVICE_ID: 'laptop',
-				...extraEnv
-			});
-			assert.equal(res.code, 0, res.stderr);
-			const snapshot = usageSnapshotSchema.parse(JSON.parse(res.stdout));
-			return { snapshot, stdout: res.stdout, stderr: res.stderr };
-		};
-		await fn({ env, home, tmp, collect });
+		await fn({ home, tmp, collect: (extraEnv) => collect({ ...env, ...extraEnv }) });
 	});
 }
 
 test('Gemini chats, JSONL sessions and headless stats count as ccusage counts them', async () => {
 	await geminiSandbox(async ({ collect }) => {
 		const { snapshot } = await collect();
-		assertUsage(byDayAndModel(snapshot), EXPECTED);
+		assertUsage(byDayAndModel(snapshot, 'gemini'), EXPECTED);
 		// sess-json-a, sess-jsonl-b, sess-stream-d and the four files without a session id.
 		assert.equal(snapshot.sessionCounts?.['7d']?.gemini, 7);
 	});
@@ -195,7 +146,7 @@ test('a file counts what it holds now: corrections, removals and copies as in cc
 		await writeFile(path, JSON.stringify(chat));
 		const corrected = await collect();
 		assert.equal(tokens(corrected.snapshot) - tokens(first.snapshot), -500);
-		const moved = byDayAndModel(corrected.snapshot);
+		const moved = byDayAndModel(corrected.snapshot, 'gemini');
 		assert.equal(moved[`${BASE} gemini-2.5-flash`].input, 5020 + 2000);
 
 		// A message removed from the file stops counting.

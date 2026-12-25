@@ -1,13 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { usageSnapshotSchema, type UsageSnapshot } from '../src/schema.ts';
 import { PROJECT_DIR, PROMPT_TEXT, writeGrokHome } from './fixtures/grok-home.ts';
-import { run, withSandbox } from './helpers.ts';
+import { assertUsage, byDayAndModel, collect, seedPricing, withSandbox } from './helpers.ts';
 
-const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 const DAY_MS = 86_400_000;
 
 // xAI list prices as LiteLLM carries them, long-context rates included so a tiered count shows.
@@ -27,44 +24,14 @@ const PRICES = {
 	}
 };
 
-type Day = { input: number; cacheRead: number; cacheWrite: number; output: number; cost: number };
-
-function byDayAndModel(snapshot: UsageSnapshot) {
-	const out: Record<string, Day> = {};
-	for (const r of snapshot.hourly) {
-		assert.equal(r.provider, 'grok');
-		const key = `${r.hour.slice(0, 10)} ${r.model}`;
-		const d = (out[key] ??= { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 });
-		d.input += r.inputTokens;
-		d.cacheRead += r.cacheReadTokens;
-		d.cacheWrite += r.cacheWrite5mTokens + r.cacheWrite1hTokens;
-		d.output += r.outputTokens;
-		d.cost += r.costUsd.input + r.costUsd.cacheRead + r.costUsd.cacheWrite + r.costUsd.output;
-	}
-	// Each hourly cost part is rounded to 1e-6 USD.
-	for (const d of Object.values(out)) d.cost = Math.round(d.cost * 1e5) / 1e5;
-	return out;
-}
-
 test('Grok Build turns count once per event and model, priced at the base rate', async () => {
 	await withSandbox(async ({ env, home }) => {
-		const cache = join(env.XDG_CACHE_HOME, 'big-spender');
-		await mkdir(cache, { recursive: true });
-		await writeFile(
-			join(cache, 'litellm-prices.json'),
-			JSON.stringify({ fetchedAt: Date.now(), models: PRICES })
-		);
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'), PRICES);
 		const now = Date.now();
 		await writeGrokHome(join(home, '.grok'), now);
 		const day = (n: number) =>
 			new Date(Math.floor(now / DAY_MS) * DAY_MS - n * DAY_MS).toISOString().slice(0, 10);
-		const collect = async () => {
-			const res = await run(COLLECTOR, ['--dry-run'], { ...env, BIG_SPENDER_DEVICE_ID: 'laptop' });
-			assert.equal(res.code, 0, res.stderr);
-			return { res, snapshot: usageSnapshotSchema.parse(JSON.parse(res.stdout)) };
-		};
-
-		const first = await collect();
+		const first = await collect(env);
 		const expected = {
 			[`${day(3)} grok-4.5-build`]: {
 				input: 12015,
@@ -105,7 +72,7 @@ test('Grok Build turns count once per event and model, priced at the base rate',
 				cost: 0.23538
 			}
 		};
-		assert.deepEqual(byDayAndModel(first.snapshot), expected);
+		assertUsage(byDayAndModel(first.snapshot, 'grok'), expected);
 		assert.deepEqual(first.snapshot.sessionCounts?.['7d'], {
 			claude: 0,
 			codex: 0,
@@ -113,7 +80,7 @@ test('Grok Build turns count once per event and model, priced at the base rate',
 			all: 2
 		});
 
-		const printed = first.res.stdout + first.res.stderr;
+		const printed = first.stdout + first.stderr;
 		for (const secret of [
 			PROJECT_DIR,
 			encodeURIComponent(PROJECT_DIR),
@@ -125,7 +92,7 @@ test('Grok Build turns count once per event and model, priced at the base rate',
 			assert.ok(!printed.includes(secret), `snapshot leaks ${secret}`);
 		}
 
-		const second = await collect();
+		const second = await collect(env);
 		assert.deepEqual(second.snapshot.hourly, first.snapshot.hourly, 'a second run adds nothing');
 
 		const session = join(
@@ -146,8 +113,8 @@ test('Grok Build turns count once per event and model, priced at the base rate',
 			}
 		});
 		await appendFile(join(session, 'updates.jsonl'), `${turn}\n${turn}\n`);
-		const third = await collect();
-		const today = byDayAndModel(third.snapshot)[`${day(0)} grok-4.5-build`];
+		const third = await collect(env);
+		const today = byDayAndModel(third.snapshot, 'grok')[`${day(0)} grok-4.5-build`];
 		assert.deepEqual([today.input, today.output], [300, 10], 'an appended turn counts once');
 		assert.equal(third.snapshot.hourly.length, first.snapshot.hourly.length + 1);
 	});
@@ -155,12 +122,7 @@ test('Grok Build turns count once per event and model, priced at the base rate',
 
 test('Grok Build edge cases: path models, fractional counts, eventless rows, late summaries', async () => {
 	await withSandbox(async ({ env, home }) => {
-		const cache = join(env.XDG_CACHE_HOME, 'big-spender');
-		await mkdir(cache, { recursive: true });
-		await writeFile(
-			join(cache, 'litellm-prices.json'),
-			JSON.stringify({ fetchedAt: Date.now(), models: PRICES })
-		);
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'), PRICES);
 		const ts = Math.floor((Date.now() - 3_600_000) / 1000);
 		const line = (usage: object, eventId?: string) =>
 			JSON.stringify({
@@ -176,10 +138,8 @@ test('Grok Build edge cases: path models, fractional counts, eventless rows, lat
 			await appendFile(join(sessions, rel), content);
 		};
 		const rows = async () => {
-			const res = await run(COLLECTOR, ['--dry-run'], { ...env, BIG_SPENDER_DEVICE_ID: 'laptop' });
-			assert.equal(res.code, 0, res.stderr);
-			const snapshot = usageSnapshotSchema.parse(JSON.parse(res.stdout));
-			assert.ok(!res.stdout.includes('secret-project'), 'a model path leaks');
+			const { snapshot, stdout } = await collect(env);
+			assert.ok(!stdout.includes('secret-project'), 'a model path leaks');
 			const out: Record<string, [number, number]> = {};
 			for (const r of snapshot.hourly) {
 				const d = (out[r.model] ??= [0, 0]);

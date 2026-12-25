@@ -2,11 +2,8 @@
 // ccusage's antigravity adapter decodes (rust/adapters/antigravity/src/parser.rs, v20.0.51).
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-
-export const sqlite: typeof import('node:sqlite') | null = await import('node:sqlite').catch(
-	() => null
-);
 
 const DAY_MS = 86_400_000;
 
@@ -18,7 +15,6 @@ export type Usage = {
 	cacheRead?: number;
 	reasoning?: number;
 	visible?: number;
-	provider?: number;
 	messageId?: string;
 	responseId?: string;
 	providerMessageId?: string;
@@ -56,7 +52,6 @@ function usage(u: Usage): number[] {
 		[10, u.visible]
 	];
 	for (const [field, value] of counts) if (value) out.push(...fVarint(field, value));
-	if (u.provider) out.push(...fVarint(6, u.provider));
 	if (u.messageId) out.push(...fBytes(7, u.messageId));
 	if (u.responseId) out.push(...fBytes(11, u.responseId));
 	if (u.providerMessageId) out.push(...fBytes(12, u.providerMessageId));
@@ -130,7 +125,7 @@ export function openDatabase(
 	{ gens = [], steps = [], trajectories = [], withStepsAndTrajectory = true }: Rows
 ) {
 	mkdirSync(dirname(path), { recursive: true });
-	const db = new sqlite!.DatabaseSync(path);
+	const db = new DatabaseSync(path);
 	db.exec('PRAGMA synchronous = OFF');
 	db.exec('BEGIN');
 	db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL)');
@@ -149,10 +144,7 @@ export function openDatabase(
 	return db;
 }
 
-export function addGenerations(
-	db: InstanceType<typeof import('node:sqlite').DatabaseSync>,
-	gens: [number, Uint8Array][]
-) {
+export function addGenerations(db: DatabaseSync, gens: [number, Uint8Array][]) {
 	const g = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)');
 	for (const [idx, data] of gens) g.run(idx, data);
 }
@@ -164,8 +156,8 @@ export function createDatabase(path: string, rows: Rows) {
 export const conversation = (home: string, name: string, root = '.gemini/antigravity') =>
 	join(home, root, 'conversations', name);
 
-export function buildAntigravityHome(home: string, nowMs = Date.now()) {
-	const day0 = Math.floor(nowMs / DAY_MS) * DAY_MS - 3 * DAY_MS;
+export function buildAntigravityHome(home: string) {
+	const day0 = Math.floor(Date.now() / DAY_MS) * DAY_MS - 3 * DAY_MS;
 	const at = (d: number, h: number, m = 0, s = 0, ms = 0) =>
 		day0 + d * DAY_MS + ((h * 60 + m) * 60 + s) * 1000 + ms;
 
@@ -493,8 +485,8 @@ export function buildAntigravityHome(home: string, nowMs = Date.now()) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	const home = process.argv[2];
-	if (!home || !sqlite) {
-		console.error('usage: node test/antigravity-fixture.ts <home>   (needs node:sqlite)');
+	if (!home) {
+		console.error('usage: node test/antigravity-fixture.ts <home>');
 		process.exit(2);
 	}
 	buildAntigravityHome(home);

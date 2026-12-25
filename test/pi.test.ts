@@ -2,12 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { usageSnapshotSchema, type UsageSnapshot } from '../src/schema.ts';
-import { run, withSandbox } from './helpers.ts';
+import type { UsageSnapshot } from '../src/schema.ts';
+import { assertUsage, byDayAndModel, collect, seedPricing, withSandbox } from './helpers.ts';
 import { SECRETS, writePiHome } from './fixtures/pi-home.ts';
-
-const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 
 const PRICES = {
 	'fireworks_ai/accounts/fireworks/models/deepseek-v4-flash': {
@@ -27,43 +24,6 @@ const PRICES = {
 	}
 };
 
-type Day = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
-
-function byDayAndModel(snapshot: UsageSnapshot): Record<string, Day> {
-	const out: Record<string, Day> = {};
-	for (const r of snapshot.hourly) {
-		assert.equal(r.provider, 'pi');
-		const d = (out[`${r.hour.slice(0, 10)} ${r.model}`] ??= {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			cost: 0
-		});
-		d.input += r.inputTokens;
-		d.output += r.outputTokens;
-		d.cacheRead += r.cacheReadTokens;
-		d.cacheWrite += r.cacheWrite5mTokens + r.cacheWrite1hTokens;
-		d.cost += r.costUsd.input + r.costUsd.cacheRead + r.costUsd.cacheWrite + r.costUsd.output;
-	}
-	return out;
-}
-
-// The collector rounds each hour's cost parts to $0.000001, so a day's sum can be off by a few.
-const COST_TOLERANCE_USD = 1e-5;
-
-function assertUsage(actual: Record<string, Day>, expected: Record<string, Day>) {
-	assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort());
-	for (const [key, { cost: expectedCost, ...expectedTokens }] of Object.entries(expected)) {
-		const { cost, ...tokens } = actual[key];
-		assert.deepEqual(tokens, expectedTokens, key);
-		assert.ok(
-			Math.abs(cost - expectedCost) < COST_TOLERANCE_USD,
-			`${key}: cost ${cost} vs ${expectedCost}`
-		);
-	}
-}
-
 async function piSandbox(
 	fn: (box: {
 		env: Record<string, string>;
@@ -74,26 +34,14 @@ async function piSandbox(
 	}) => Promise<void>
 ) {
 	await withSandbox(async ({ env, home }) => {
-		const cache = join(env.XDG_CACHE_HOME, 'big-spender');
-		await mkdir(cache, { recursive: true });
-		await writeFile(
-			join(cache, 'litellm-prices.json'),
-			JSON.stringify({ fetchedAt: Date.now(), models: PRICES })
-		);
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'), PRICES);
 		const { sessions, files } = writePiHome(home, NOW);
-		const collect = async (...args: string[]) => {
-			const res = await run(COLLECTOR, ['--dry-run', ...args], {
-				...env,
-				BIG_SPENDER_DEVICE_ID: 'laptop'
-			});
-			assert.equal(res.code, 0, res.stderr);
-			return { snapshot: usageSnapshotSchema.parse(JSON.parse(res.stdout)), stdout: res.stdout };
-		};
-		await fn({ env, home, sessions, files, collect });
+		await fn({ env, home, sessions, files, collect: (...args) => collect(env, ...args) });
 	});
 }
 
 const jsonl = (lines: object[]) => lines.map((l) => `${JSON.stringify(l)}\n`).join('');
+const sum = (s: UsageSnapshot) => s.hourly.reduce((n, r) => n + r.inputTokens + r.outputTokens, 0);
 
 const DAY_MS = 86_400_000;
 const NOW = Date.now();
@@ -103,7 +51,7 @@ const day = (n: number) =>
 test('pi sessions count every call once: forks, transcripts and repeats are not counted twice', async () => {
 	await piSandbox(async ({ collect }) => {
 		const { snapshot } = await collect();
-		assertUsage(byDayAndModel(snapshot), {
+		assertUsage(byDayAndModel(snapshot, 'pi'), {
 			[`${day(0)} claude-sonnet-4-5`]: {
 				input: 1512,
 				output: 2980,
@@ -180,8 +128,6 @@ test('a second run over unchanged pi logs adds nothing, and a new call adds only
 			})}\n`
 		);
 		const after = await collect();
-		const sum = (s: UsageSnapshot) =>
-			s.hourly.reduce((n, r) => n + r.inputTokens + r.outputTokens, 0);
 		assert.equal(sum(after.snapshot) - sum(first.snapshot), 18);
 	});
 });
@@ -241,7 +187,7 @@ test('a fork counts the same whether its parent later moves to another branch or
 		const ts = new Date(Date.now() - 60_000).toISOString();
 		await appendFile(
 			root,
-			[
+			jsonl([
 				{ type: 'message', id: 'e20', parentId: 'e3', timestamp: ts, message: { role: 'user' } },
 				{
 					type: 'message',
@@ -254,15 +200,11 @@ test('a fork counts the same whether its parent later moves to another branch or
 						usage: { input: 7, output: 11, cacheRead: 0, cacheWrite: 0, totalTokens: 18 }
 					}
 				}
-			]
-				.map((l) => `${JSON.stringify(l)}\n`)
-				.join('')
+			])
 		);
 		const incremental = await collect();
 		const rescan = await collect('--reset');
 		assert.deepEqual(rescan.snapshot.hourly, incremental.snapshot.hourly);
-		const sum = (s: UsageSnapshot) =>
-			s.hourly.reduce((n, r) => n + r.inputTokens + r.outputTokens, 0);
 		assert.equal(sum(rescan.snapshot) - sum(first.snapshot), 18);
 	});
 });

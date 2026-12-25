@@ -2,11 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { usageSnapshotSchema } from '../src/schema.ts';
-import { run, withSandbox } from './helpers.ts';
+import { collect, seedPricing, withSandbox } from './helpers.ts';
 
-const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 const HOUR_MS = 3_600_000;
 const HOUR = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
 const at = (hoursAgo: number) => new Date(HOUR - hoursAgo * HOUR_MS + 60_000).toISOString();
@@ -40,20 +37,9 @@ async function sessionFile(root: string, session: string, text: string, append =
 	return dir;
 }
 
-async function collect(env: Record<string, string>) {
-	const res = await run(COLLECTOR, ['--dry-run'], { ...env, BIG_SPENDER_DEVICE_ID: 'laptop' });
-	assert.equal(res.code, 0, res.stderr);
-	return { raw: res.stdout, snapshot: usageSnapshotSchema.parse(JSON.parse(res.stdout)) };
-}
-
 async function box(fn: (b: { env: Record<string, string>; root: string }) => Promise<void>) {
 	await withSandbox(async ({ env, home }) => {
-		const cache = join(env.XDG_CACHE_HOME, 'big-spender');
-		await mkdir(cache, { recursive: true });
-		await writeFile(
-			join(cache, 'litellm-prices.json'),
-			JSON.stringify({ fetchedAt: Date.now(), models: PRICES })
-		);
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'), PRICES);
 		await fn({ env, root: join(home, '.copilot') });
 	});
 }
@@ -118,8 +104,6 @@ test('shutdown-only files count each resume as the growth since the last shutdow
 			[600, 400, 100],
 			[0, 500, 60]
 		]);
-		const total = snapshot.hourly.reduce((n, r) => n + r.inputTokens + r.cacheReadTokens, 0);
-		assert.equal(total, 1500);
 	});
 });
 
@@ -215,7 +199,7 @@ test('the snapshot carries no session name, path or prompt text', async () => {
 					cwd: '/home/someone/project'
 				})
 		);
-		const { raw } = await collect(env);
+		const { stdout } = await collect(env);
 		for (const text of [
 			'sess-private-name',
 			secret,
@@ -223,7 +207,7 @@ test('the snapshot carries no session name, path or prompt text', async () => {
 			'session-state',
 			'events.jsonl'
 		]) {
-			assert.ok(!raw.includes(text), `${text} leaked`);
+			assert.ok(!stdout.includes(text), `${text} leaked`);
 		}
 	});
 });
@@ -264,7 +248,7 @@ test('a bring-your-own-key resource id or gateway path is cut to its last segmen
 					inputTokens: 10
 				})
 		);
-		const { raw, snapshot } = await collect(env);
+		const { stdout, snapshot } = await collect(env);
 		assert.deepEqual(snapshot.hourly.map((r) => r.model).sort(), [
 			'bare-model',
 			'other-model',
@@ -272,7 +256,7 @@ test('a bring-your-own-key resource id or gateway path is cut to its last segmen
 			'url-model'
 		]);
 		for (const text of ['123456789012', 'private-tenant', 'arn:', 'account_id', 'gateway']) {
-			assert.ok(!raw.includes(text), `${text} leaked`);
+			assert.ok(!stdout.includes(text), `${text} leaked`);
 		}
 	});
 });
