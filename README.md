@@ -331,8 +331,9 @@ Next.js route handler (`export const POST = (request: Request) => bs.ingest(requ
 - `ingest(request)`: handles a collector's `POST` and returns a `Response` (`503` when
   `ingestToken` is missing or empty, `401`, `413`, `415`, `422`, or `200` with
   `{ ok, deviceId, rows, result: 'stored' | 'stale' }`).
-- `summary(now?)`: the merged totals for every range. The result is cached for five minutes and
-  recomputed right after an ingest.
+- `summary(now?)`: the merged totals for every range. You get the same object for five minutes, or
+  until an ingest. After that you get a new one with a new `generatedAt`, computed again only if a
+  snapshot, the UTC day or `devices` changed.
 - `limits(now?)`: the [usage limit](#usage-limits) summary, cached the same way.
 - `limitHits(request)`: the admin-only hit list as a `Response`. It answers `503` when `adminToken` is missing, empty or equal to `ingestToken`, `401` for a wrong bearer token, and `200` with `cache-control: no-store`. It is computed fresh on each call.
 

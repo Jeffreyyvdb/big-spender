@@ -1,9 +1,10 @@
-import type { DeviceConfig } from '../devices.ts';
+import { resolveDevices, type DeviceConfig } from '../devices.ts';
 import { fileStore } from '../store.ts';
 import { limitHits, summarizeLimits, type LimitHitsReport, type LimitsSummary } from '../limits.ts';
 import { summarize, type UsageSummary } from '../summary.ts';
 import { authorized } from './auth.ts';
 import { createIngest } from './ingest.ts';
+import { cachedTotals } from './totals.ts';
 
 export {
 	DEVICE_ID,
@@ -42,8 +43,6 @@ export {
 	type UsageSummary
 } from '../summary.ts';
 
-const SUMMARY_TTL_MS = 5 * 60 * 1000;
-
 export type BigSpenderOptions = {
 	/** Directory for the per-device snapshot files. Use a persistent volume. */
 	dataDir: string;
@@ -60,7 +59,7 @@ export type BigSpenderOptions = {
 export type BigSpender = {
 	/** Handles a collector's `POST`. Wire it to whatever route you serve ingest on. */
 	ingest(request: Request): Promise<Response>;
-	/** Merged totals for every range, recomputed at most every few minutes or after an ingest. */
+	/** Merged totals for every range: a new object after an ingest or five minutes. */
 	summary(now?: number): Promise<UsageSummary>;
 	/** Subscription limit hits over the last 90 UTC days, cached like `summary`. */
 	limits(now?: number): Promise<LimitsSummary>;
@@ -76,35 +75,28 @@ export function createBigSpender({
 }: BigSpenderOptions): BigSpender {
 	const admin = adminToken?.trim();
 	const store = fileStore(dataDir);
-	let cache: { value: UsageSummary; computedAt: number } | null = null;
-	let limitsCache: { value: LimitsSummary; computedAt: number } | null = null;
+	const summary = cachedTotals(
+		store,
+		(snapshots, now) => summarize(snapshots, now, devices),
+		(snapshots) =>
+			resolveDevices(
+				snapshots.map((s) => s.deviceId),
+				devices
+			)
+	);
+	const limits = cachedTotals(store, summarizeLimits);
 
 	return {
 		ingest: createIngest({
 			store,
 			token: ingestToken,
 			onStored: () => {
-				cache = null;
-				limitsCache = null;
+				summary.drop();
+				limits.drop();
 			}
 		}),
-		async summary(now = Date.now()) {
-			// Check the cache after the await, with nothing async from there on: of the callers waiting for
-			// the list, the first computes and the others find its value.
-			const snapshots = await store.list();
-			if (cache && now - cache.computedAt < SUMMARY_TTL_MS) return cache.value;
-			const value = summarize(snapshots, now, devices);
-			cache = { value, computedAt: now };
-			return value;
-		},
-		async limits(now = Date.now()) {
-			// After the await, as in `summary`.
-			const snapshots = await store.list();
-			if (limitsCache && now - limitsCache.computedAt < SUMMARY_TTL_MS) return limitsCache.value;
-			const value = summarizeLimits(snapshots, now);
-			limitsCache = { value, computedAt: now };
-			return value;
-		},
+		summary: summary.read,
+		limits: limits.read,
 		async limitHits(request) {
 			if (!admin) return Response.json({ error: 'admin is not configured' }, { status: 503 });
 			if (admin === ingestToken?.trim()) {
