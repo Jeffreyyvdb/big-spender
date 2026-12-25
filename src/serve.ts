@@ -55,7 +55,7 @@ export async function loadServeConfig(
 		strict: true
 	});
 
-	const rawPort = values.port ?? env.PORT ?? '8787';
+	const rawPort = values.port ?? (env.PORT || '8787');
 	const port = Number(rawPort);
 	if (!Number.isInteger(port) || port < 0 || port > 65535) {
 		throw new Error(`invalid port "${rawPort}"`);
@@ -77,7 +77,7 @@ export async function loadServeConfig(
 	return {
 		port,
 		host: values.host ?? env.HOST ?? '0.0.0.0',
-		dataDir: values.data ?? env.BIG_SPENDER_DATA_DIR ?? './data',
+		dataDir: values.data ?? (env.BIG_SPENDER_DATA_DIR || './data'),
 		ingestToken: env.BIG_SPENDER_INGEST_TOKEN?.trim() || undefined,
 		adminToken: env.BIG_SPENDER_ADMIN_TOKEN?.trim() || undefined,
 		devices
