@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -19,7 +20,7 @@ const ACCESS_TOKEN = 'access-xyz';
 const DAY_MS = 86_400_000;
 
 type CursorEvent = Record<string, unknown>;
-type UsageRequest = { startDate: number; endDate: number; returned: number };
+type UsageRequest = { startDate: number; endDate: number; pageSize: number; returned: number };
 
 function event(
 	ts: number,
@@ -48,6 +49,8 @@ type FakeCursor = {
 	shortBy: number;
 	countBonus: number;
 	dropAfter: number;
+	/** Status and body for requests that only ask for the count. */
+	countReply: [number, unknown] | null;
 	errorOnce: Record<string, string> | null;
 };
 
@@ -63,7 +66,8 @@ async function withCursor(
 		accessToken: ACCESS_TOKEN,
 		shortBy: 0,
 		countBonus: 0,
-		dropAfter: 0
+		dropAfter: 0,
+		countReply: null
 	};
 	const server = createServer(async (req, res) => {
 		let text = '';
@@ -83,12 +87,13 @@ async function withCursor(
 			) {
 				return reply(401, { error: 'no' });
 			}
-			if (api.errorOnce) {
+			const body = JSON.parse(text);
+			// These two faults are for a read; a request that only counts passes them by.
+			if (api.errorOnce && body.pageSize > 1) {
 				const error = api.errorOnce;
 				api.errorOnce = null;
 				return reply(200, error);
 			}
-			const body = JSON.parse(text);
 			const startDate = Number(body.startDate);
 			const endDate = Number(body.endDate);
 			const inside = events
@@ -99,9 +104,10 @@ async function withCursor(
 				})
 				.sort((a, b) => Number(b.timestamp) - Number(a.timestamp));
 			const page = inside.slice(0, body.pageSize).slice(api.shortBy);
-			const bonus = api.countBonus;
-			api.countBonus = 0;
-			requests.push({ startDate, endDate, returned: page.length });
+			const bonus = body.pageSize > 1 ? api.countBonus : 0;
+			api.countBonus -= bonus;
+			requests.push({ startDate, endDate, pageSize: body.pageSize, returned: page.length });
+			if (body.pageSize === 1 && api.countReply) return reply(...api.countReply);
 			if (api.dropAfter && --api.dropAfter === 0) {
 				res.writeHead(200, { 'content-type': 'application/json' });
 				return res.write('{"totalUsageEventsCount":', () => res.destroy());
@@ -681,8 +687,15 @@ async function withHourly(fn: (h: Hourly) => Promise<void>, count = 1500) {
 const ok = (res: { code: number; stderr: string }) => assert.equal(res.code, 0, res.stderr);
 const lateEvent = (ts: number) =>
 	event(ts, 'late-model', { inputTokens: 5, totalCents: 1 }, { conversationId: `late-${ts}` });
-/** The first day the last run asked for. */
-const readFrom = (requests: UsageRequest[]) => Math.min(...requests.map((r) => r.startDate));
+/** The windows a run read events from, without the request that only counts. */
+const reads = (requests: UsageRequest[]) => requests.filter((r) => r.pageSize > 1);
+const readFrom = (requests: UsageRequest[]) => Math.min(...reads(requests).map((r) => r.startDate));
+/** Kept days as the collector would have written them. */
+const sealed = (kept: any) => {
+	const { id, fullAt, readAt, days, buckets } = kept;
+	const text = JSON.stringify([id, fullAt, readAt, days, buckets]);
+	return { ...kept, sum: createHash('sha256').update(text).digest('base64url').slice(0, 16) };
+};
 
 test('an hourly run reads only the last days again and sends what a full read would', async () => {
 	await withHourly(async ({ events, requests, runAt, fullAt, posted }) => {
@@ -694,9 +707,12 @@ test('an hourly run reads only the last days again and sends what a full read wo
 		events.push(lateEvent(now - 1000), lateEvent(dayStart(now) - 2 * DAY_MS));
 		ok(await runAt(now));
 		assert.deepEqual(
-			requests.map(({ startDate, endDate }) => ({ startDate, endDate })),
-			[{ startDate: dayStart(now) - 2 * DAY_MS, endDate: now }],
-			'one request, from the start of a UTC day'
+			requests.map(({ startDate, endDate, pageSize }) => [startDate, endDate, pageSize]),
+			[
+				[dayStart(now) - 90 * DAY_MS, older, 1],
+				[dayStart(now) - 2 * DAY_MS, now, 1000]
+			],
+			'a count of the kept days, then one read from the start of a UTC day'
 		);
 		const sent = await posted(now);
 		assert.deepEqual(sent, await fullAt(now));
@@ -704,10 +720,11 @@ test('an hourly run reads only the last days again and sends what a full read wo
 		assert.equal(sent.hourly.filter((r) => r.model === 'late-model').length, 2);
 		assert.equal(sent.sessionCounts?.['90d'].cursor, 402);
 
-		// A change to an older day waits for the daily full read.
-		events.push(lateEvent(older));
+		// A corrected price leaves the count the same, so it waits for the daily full read.
+		const corrected = events.find((e) => Number(e.timestamp) <= older)!;
+		corrected.tokenUsage = { inputTokens: 1, totalCents: 900 };
 		ok(await runAt(now + HOUR_MS));
-		assert.equal(requests.length, 1);
+		assert.equal(requests.length, 2);
 		assert.notDeepEqual(await posted(now + HOUR_MS), await fullAt(now + HOUR_MS));
 		const nextDay = T0 + 22 * HOUR_MS;
 		ok(await runAt(nextDay));
@@ -752,27 +769,33 @@ test('kept Cursor days that cannot be trusted lead to a full read', async () => 
 			...good.cursorKept,
 			buckets: { ...good.cursorKept.buckets, [k]: b }
 		});
+		const day = Object.keys(good.cursorKept.days)[0];
+		const { [key]: _, ...oneLess } = good.cursorKept.buckets;
+		assert.deepEqual(sealed(good.cursorKept), good.cursorKept);
 		const bad: Record<string, unknown> = {
 			missing: undefined,
 			'not an object': [],
 			'no buckets': { ...good.cursorKept, buckets: null },
-			'no read time': { ...good.cursorKept, readAt: undefined },
-			'no full read time': { ...good.cursorKept, fullAt: 'x' },
-			'another id': { ...good.cursorKept, id: 'x' },
-			'a read later than now': { ...good.cursorKept, readAt: now + 1 },
-			'a full read after the last read': { ...good.cursorKept, fullAt: T0 + 1 },
-			'an old full read': { ...good.cursorKept, fullAt: now - 22 * HOUR_MS },
-			'a null count': withBucket(key, { ...bucket, input: null }),
-			'a negative count': withBucket(key, { ...bucket, output: -1 }),
-			'no cost': withBucket(key, { ...bucket, cost: undefined }),
-			'no sessions': withBucket(key, { ...bucket, sessions: undefined }),
-			'a malformed key': withBucket(key.replace('cursor', 'claude'), bucket),
-			'an hour that is read again': withBucket(`${dayStart(T0)}|cursor|composer-2|0`, bucket)
+			'no sum': { ...good.cursorKept, sum: undefined },
+			// Well formed, but not what was read.
+			'a changed count': withBucket(key, { ...bucket, input: bucket.input + 1 }),
+			'a changed cost': withBucket(key, { ...bucket, cost: { ...bucket.cost, output: 9 } }),
+			'a changed session': withBucket(key, { ...bucket, sessions: ['x'] }),
+			'a lost bucket': { ...good.cursorKept, buckets: oneLess },
+			'a changed read time': { ...good.cursorKept, readAt: T0 - 1 },
+			// Intact, but not for this run.
+			'another id': sealed({ ...good.cursorKept, id: 'x' }),
+			'a read later than now': sealed({ ...good.cursorKept, readAt: now + 1 }),
+			'an old full read': sealed({ ...good.cursorKept, fullAt: now - 22 * HOUR_MS }),
+			'another number of events': sealed({
+				...good.cursorKept,
+				days: { ...good.cursorKept.days, [day]: good.cursorKept.days[day] + 1 }
+			})
 		};
 		for (const [name, cursorKept] of Object.entries(bad)) {
 			await writeState({ ...good, cursorKept });
 			ok(await runAt(now));
-			assert.equal(requests[0].startDate, ninety, name);
+			assert.equal(readFrom(requests), ninety, name);
 			assert.deepEqual(await posted(now), expected, name);
 			assert.equal((await readState()).cursorKept.fullAt, now, name);
 		}
@@ -810,8 +833,106 @@ test('kept Cursor days that cannot be trusted lead to a full read', async () => 
 		// An older collector passes on what it does not know, and may have run in between.
 		await writeState({ ...good, buckets: {}, seen: {} });
 		ok(await runAt(now));
-		assert.equal(requests.length, 1);
+		assert.equal(reads(requests).length, 1);
 		assert.deepEqual(await posted(now), expected);
+	});
+});
+
+test('an event added to or removed from an old day is sent on the next run', async () => {
+	await withHourly(async ({ events, requests, runAt, fullAt, posted }) => {
+		let now = T0;
+		ok(await runAt(now));
+		const old = dayStart(T0) - 10 * DAY_MS;
+		const noTokens = event(old + 5, 'free', null);
+		const oldest = dayStart(T0) - 90 * DAY_MS;
+		const lastKept = dayStart(T0) - 2 * DAY_MS - 1;
+		const changes: [string, () => unknown][] = [
+			['added', () => events.push(lateEvent(old))],
+			[
+				'removed',
+				() =>
+					events.splice(
+						events.findIndex((e) => Number(e.timestamp) === old),
+						1
+					)
+			],
+			['added without tokens', () => events.push(noTokens)],
+			['added in the first kept ms', () => events.push(lateEvent(oldest))],
+			['added in the last kept ms', () => events.push(lateEvent(lastKept))],
+			[
+				'moved into the days read again',
+				() => (events.find((e) => Number(e.timestamp) === lastKept)!.timestamp = `${T0 - 5}`)
+			],
+			[
+				'moved into the kept days',
+				() => (events.find((e) => Number(e.timestamp) === T0 - 5)!.timestamp = `${lastKept}`)
+			]
+		];
+		for (const [name, change] of changes) {
+			change();
+			now += HOUR_MS;
+			const res = await runAt(now);
+			ok(res);
+			assert.match(res.stderr, /older Cursor usage changed or could not be checked/, name);
+			assert.equal(readFrom(requests), oldest, name);
+			assert.deepEqual(await posted(now), await fullAt(now), name);
+			now += HOUR_MS;
+			ok(await runAt(now));
+			assert.equal(reads(requests).length, 1, `${name}: the next run is short again`);
+			assert.deepEqual(await posted(now), await fullAt(now), name);
+		}
+	});
+});
+
+test('days that leave the 90 days or join the kept ones do not change the count', async () => {
+	await withHourly(async ({ events, requests, runAt, fullAt, posted }) => {
+		const evening = dayStart(T0) + DAY_MS - 10 * 60_000;
+		events.push(
+			event(dayStart(T0) - 90 * DAY_MS + 1, 'free', null),
+			lateEvent(dayStart(T0) - 90 * DAY_MS + 2),
+			event(dayStart(T0) - 2 * DAY_MS, 'free', null)
+		);
+		ok(await runAt(evening));
+		const firstDay = dayStart(T0) - 89 * DAY_MS;
+		for (const minutes of [20, 80, 140]) {
+			const now = evening + minutes * 60_000;
+			ok(await runAt(now));
+			assert.equal(readFrom(requests), dayStart(T0) - (minutes === 20 ? 2 : 1) * DAY_MS);
+			// fullAt is a first run, which also sends what left the 90 days.
+			events.splice(0, events.length, ...events.filter((e) => Number(e.timestamp) >= firstDay));
+			assert.deepEqual(await posted(now), await fullAt(now));
+		}
+	});
+});
+
+test('a count that is missing, odd or refused leads to a full read', async () => {
+	await withHourly(async ({ api, requests, runAt, fullAt, posted, readState, writeState }) => {
+		ok(await runAt(T0));
+		const good = await readState();
+		const now = T0 + HOUR_MS;
+		const expected = await fullAt(now);
+		const n = Object.values<number>(good.cursorKept.days).reduce((a, b) => a + b, 0);
+		const event = { timestamp: '1' };
+		const replies: [number, unknown, boolean][] = [
+			[200, { totalUsageEventsCount: n, usageEventsDisplay: [event] }, true],
+			[200, { totalUsageEventsCount: String(n), usageEventsDisplay: [event] }, true],
+			[200, {}, false],
+			[200, { usageEventsDisplay: [event] }, false],
+			[200, { totalUsageEventsCount: null }, false],
+			[200, { totalUsageEventsCount: -n }, false],
+			[200, { totalUsageEventsCount: n + 0.5 }, false],
+			[200, { totalUsageEventsCount: n, code: 'unavailable' }, false],
+			[200, [], false],
+			[500, {}, false]
+		];
+		for (const [status, body, trusted] of replies) {
+			await writeState(good);
+			api.countReply = [status, body];
+			ok(await runAt(now));
+			const from = dayStart(now) - (trusted ? 2 : 90) * DAY_MS;
+			assert.equal(readFrom(requests), from, JSON.stringify([status, body]));
+			assert.deepEqual(await posted(now), expected);
+		}
 	});
 });
 
@@ -824,12 +945,12 @@ test('a failed read sends nothing and leaves the kept Cursor days alone', async 
 			() => (api.shortBy = 1),
 			() => (api.countBonus = 1),
 			() => (api.errorOnce = { code: 'unavailable' }),
-			() => (api.dropAfter = 1)
+			() => (api.dropAfter = 2)
 		];
 		// Enough new events that the read is split, so it can also fail between two halves.
 		const now = T0 + HOUR_MS;
 		for (let i = 0; i < 1200; i++) events.push(lateEvent(T0 + i * 1000));
-		for (const [i, breakIt] of [...breakers, () => (api.dropAfter = 2)].entries()) {
+		for (const [i, breakIt] of [...breakers, () => (api.dropAfter = 3)].entries()) {
 			breakIt();
 			const failed = await runAt(now);
 			assert.equal(failed.code, 1, `failure ${i}`);
