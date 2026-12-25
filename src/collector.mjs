@@ -482,14 +482,21 @@ function claudeLimit(state, o) {
 const CODEX_WINDOW_NAMES = { 300: 'five_hour', 10080: 'seven_day' };
 
 // Codex token_count lines carry the account's rate limits; a window is null until it is in use.
+// A line whose limit_id is not `codex` is about an additional limit: its windows get the names
+// codexWindows gives them, and like there it is skipped without a limit_name.
 function codexLimits(state, o, rateLimits) {
 	const ts = Date.parse(o.timestamp);
 	if (!Number.isFinite(ts) || !rateLimits) return;
+	const extra = rateLimits.limit_id && rateLimits.limit_id !== 'codex';
+	const name =
+		extra && typeof rateLimits.limit_name === 'string' ? slug(rateLimits.limit_name) : '';
+	if (extra && !name) return;
 	for (const slot of ['primary', 'secondary']) {
 		const w = rateLimits[slot];
 		if (!w || typeof w.used_percent !== 'number') continue;
 		const minutes = Number(w.window_minutes);
-		const window = CODEX_WINDOW_NAMES[minutes] ?? `${minutes}m`;
+		const base = CODEX_WINDOW_NAMES[minutes] ?? `${minutes}m`;
+		const window = (name ? `${base}_${name}` : base).slice(0, 40);
 		const resetsAtMs =
 			typeof w.resets_at === 'number'
 				? w.resets_at * 1000

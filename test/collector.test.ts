@@ -561,7 +561,7 @@ const limitKey = (l: StoredLimit) =>
 async function limitsAfter(
 	{ home, env }: Sandbox,
 	stored: StoredLimit[],
-	reports: { resetMs: number; percent: number }[],
+	reports: { resetMs: number; percent: number; limit?: Record<string, unknown> }[],
 	extraEnv: Record<string, string> = {}
 ) {
 	const cache = join(env.XDG_CACHE_HOME, 'big-spender');
@@ -579,7 +579,7 @@ async function limitsAfter(
 			fixes: ['claude-final-output', 'usage-limits', 'codex-refusals']
 		})
 	);
-	const lines = reports.map(({ resetMs, percent }) =>
+	const lines = reports.map(({ resetMs, percent, limit }) =>
 		JSON.stringify({
 			type: 'event_msg',
 			timestamp: iso(Date.now()),
@@ -587,6 +587,7 @@ async function limitsAfter(
 				type: 'token_count',
 				info: null,
 				rate_limits: {
+					...limit,
 					primary: { used_percent: percent, window_minutes: 300, resets_at: resetMs / 1000 }
 				}
 			}
@@ -659,6 +660,34 @@ test('a Codex limit line finds its stored window by reset time', async () => {
 			);
 		});
 	}
+});
+
+test('a Codex limit line of an additional limit stays out of the main window', async () => {
+	await withSandbox(async (box) => {
+		const resetMs = Math.floor(Date.now() / HOUR) * HOUR + 2 * HOUR;
+		const report = (percent: number, limit_id: string, limit_name: string | null) => ({
+			resetMs,
+			percent,
+			limit: { limit_id, limit_name }
+		});
+		const limits = await limitsAfter(
+			box,
+			[],
+			[
+				report(20, 'codex', null),
+				report(100, 'codex_bengalfox', 'GPT-5.3-Codex-Spark'),
+				// Without a name there is no window to put it in; the poll skips it too.
+				report(100, 'codex_unnamed', null)
+			]
+		);
+		assert.deepEqual(
+			limits.map(([, l]) => [l.window, l.peakPercent, l.hitAt !== undefined]),
+			[
+				['five_hour', 20, false],
+				['five_hour_gpt_5_3_codex_spark', 100, true]
+			]
+		);
+	});
 });
 
 test('a Codex limit line does not walk every stored window', async () => {
