@@ -808,6 +808,39 @@ test('a Codex limit line does not walk every stored window', async () => {
 	});
 });
 
+test('--summary prints the latest hit of a window that two accounts share', async () => {
+	await withSandbox(async ({ env }) => {
+		const cache = join(env.XDG_CACHE_HOME, 'big-spender');
+		await seedPricing(cache);
+		const now = Date.now();
+		const week = (account: string, resetDays: number, hitDaysAgo: number) => ({
+			provider: 'claude',
+			account,
+			window: 'seven_day',
+			resetsAt: iso(now + resetDays * 24 * HOUR),
+			peakPercent: 100,
+			hitAt: iso(now - hitDaysAgo * 24 * HOUR)
+		});
+		// The account whose window resets last was hit first.
+		const stored = [week('a', 1, 2), week('b', 4, 4)];
+		await writeFile(
+			join(cache, 'state.json'),
+			JSON.stringify({
+				version: 1,
+				files: {},
+				seen: {},
+				buckets: {},
+				limits: Object.fromEntries(stored.map((l) => [limitKey(l), l])),
+				fixes: ['claude-final-output', 'usage-limits', 'codex-refusals']
+			})
+		);
+		const res = await run(COLLECTOR, ['--summary'], env);
+		assert.equal(res.code, 0, res.stderr);
+		const last = stored[0].hitAt.slice(0, 16).replace('T', ' ');
+		assert.match(res.stderr, new RegExp(`claude seven_day +2x  last ${last}$`, 'm'));
+	});
+});
+
 type LimitReport = {
 	provider: string;
 	account?: string;

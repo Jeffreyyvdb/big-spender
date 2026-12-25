@@ -3799,7 +3799,9 @@ function limitLines(snapshot, nowMs) {
 	if (!hits.size) return [];
 	return [
 		'Limits hit, last 7 days (UTC)',
-		...[...hits].map(([key, times]) => `  ${key.padEnd(24)} ${times.length}x  last ${times.at(-1)}`)
+		...[...hits].map(
+			([key, times]) => `  ${key.padEnd(24)} ${times.length}x  last ${times.sort().at(-1)}`
+		)
 	];
 }
 
