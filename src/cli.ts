@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { defaultContext, UsageError, type Context } from './context.ts';
 import { install, INSTALL_USAGE, uninstall, UNINSTALL_USAGE } from './install.ts';
 import { push, PUSH_USAGE } from './push.ts';
@@ -17,14 +18,16 @@ type Command = {
 const status: Command = {
 	summary: "Print this machine's 24h usage summary. Sends nothing.",
 	usage: 'Usage: big-spender status',
-	run: (_args, ctx) =>
-		new Promise((resolve) => {
+	run: async (args, ctx) => {
+		parseArgs({ args, options: {}, strict: true });
+		return new Promise((resolve) => {
 			const child = spawn(process.execPath, [ctx.collector, '--summary'], {
 				env: ctx.env,
 				stdio: 'inherit'
 			});
 			child.on('close', (code) => resolve(code ?? 1));
-		})
+		});
+	}
 };
 
 const update: Command = {
@@ -34,11 +37,13 @@ const update: Command = {
 Installs the newest big-spender release on npm that is at least 3 days old and newer than the
 installed one, by running \`npx big-spender@<version> install\`, or \`bunx\` when there is no npx.
 Does nothing when this machine is current. \`big-spender install --auto-update\` runs this daily.`,
-	run: (_args, ctx) =>
-		new Promise((resolve) => {
+	run: async (args, ctx) => {
+		parseArgs({ args, options: {}, strict: true });
+		return new Promise((resolve) => {
 			const child = spawn(process.execPath, [ctx.updater], { env: ctx.env, stdio: 'inherit' });
 			child.on('close', (code) => resolve(code ?? 1));
-		})
+		});
+	}
 };
 
 export const commands: Record<string, Command> = {
