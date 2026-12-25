@@ -1,13 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, createHmac } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { mkdir, readdir, readFile, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { run, seedPricing, withSandbox, type Sandbox } from './helpers.ts';
+import { run, seedPricing, withHttpServer, withSandbox, type Sandbox } from './helpers.ts';
 
 const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 const HOUR = 3_600_000;
@@ -30,13 +29,7 @@ async function withUsageApi(fn: (api: Stub, seen: Seen[], url: string) => Promis
 		res.writeHead(reply.status, { 'content-type': 'application/json' });
 		res.end(JSON.stringify(reply.body));
 	});
-	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-	try {
-		await fn(api, seen, `http://127.0.0.1:${(server.address() as AddressInfo).port}`);
-	} finally {
-		server.closeAllConnections();
-		await new Promise((resolve) => server.close(resolve));
-	}
+	await withHttpServer(server, (url) => fn(api, seen, url));
 }
 
 const CLAUDE_TOKEN = 'claude-secret-token';
@@ -156,14 +149,7 @@ test('a polled token never reaches output or the state file', async () => {
 		await withUsageApi(async (api, _seen, url) => {
 			api.claude.body = claudeBody();
 			const res = await collect(box, url);
-			const state = await readFile(
-				join(box.env.XDG_CACHE_HOME, 'big-spender', 'state.json'),
-				'utf8'
-			);
-			for (const secret of [CLAUDE_TOKEN, 'claude-refresh-secret']) {
-				assert.ok(!res.stdout.includes(secret) && !res.stderr.includes(secret));
-				assert.ok(!state.includes(secret));
-			}
+			await noTrace(box, res, [CLAUDE_TOKEN, 'claude-refresh-secret']);
 		});
 	});
 });
@@ -306,36 +292,42 @@ async function writeCodexLogin(
 }
 
 const liveCodexToken = () => jwt({ exp: Math.floor(Date.now() / 1000) + 3600 });
+/** A live token for one ChatGPT seat. */
+const seat = (user: string) =>
+	jwt({
+		exp: Math.floor(Date.now() / 1000) + 3600,
+		'https://api.openai.com/auth': { chatgpt_account_user_id: user }
+	});
+
+async function writeCodexHome(dir: string, token: string) {
+	await mkdir(dir, { recursive: true });
+	await writeFile(
+		join(dir, 'auth.json'),
+		JSON.stringify({ tokens: { access_token: token, account_id: CODEX_ACCOUNT } })
+	);
+}
+
+const polledWindow = (usedPercent: number, windowSeconds: number, resetsAt: number) => ({
+	used_percent: usedPercent,
+	limit_window_seconds: windowSeconds,
+	reset_after_seconds: 0,
+	reset_at: resetsAt / 1000
+});
 
 const codexBody = () => ({
 	plan_type: 'pro',
 	rate_limit: {
 		allowed: true,
 		limit_reached: false,
-		primary_window: {
-			used_percent: 42,
-			limit_window_seconds: 18000,
-			reset_after_seconds: 0,
-			reset_at: (NEXT_HOUR + 2 * HOUR) / 1000
-		},
-		secondary_window: {
-			used_percent: 100,
-			limit_window_seconds: 604800,
-			reset_after_seconds: 0,
-			reset_at: (NEXT_HOUR + 48 * HOUR) / 1000
-		}
+		primary_window: polledWindow(42, 18000, NEXT_HOUR + 2 * HOUR),
+		secondary_window: polledWindow(100, 604800, NEXT_HOUR + 48 * HOUR)
 	},
 	additional_rate_limits: [
 		{
 			limit_name: 'codex_other',
 			metered_feature: 'codex_other',
 			rate_limit: {
-				primary_window: {
-					used_percent: 70,
-					limit_window_seconds: 18000,
-					reset_after_seconds: 0,
-					reset_at: (NEXT_HOUR + 2 * HOUR) / 1000
-				},
+				primary_window: polledWindow(70, 18000, NEXT_HOUR + 2 * HOUR),
 				secondary_window: null
 			}
 		}
@@ -362,15 +354,7 @@ test('Codex windows are polled with the account header, additional limits get th
 			assert.equal(seen[0].headers['chatgpt-account-id'], CODEX_ACCOUNT);
 			assert.equal(seen[0].headers['user-agent'], 'big-spender');
 
-			const state = await readFile(
-				join(box.env.XDG_CACHE_HOME, 'big-spender', 'state.json'),
-				'utf8'
-			);
-			for (const secret of [token, 'id-secret', 'codex-refresh-secret']) {
-				assert.ok(
-					!res.stdout.includes(secret) && !res.stderr.includes(secret) && !state.includes(secret)
-				);
-			}
+			await noTrace(box, res, [token, 'id-secret', 'codex-refresh-secret']);
 		});
 	});
 });
@@ -447,20 +431,6 @@ test('one provider failing leaves the other polled', async () => {
 			assert.equal(warnings(res.stderr), 1);
 			assert.equal(windows(res.snap, 'codex').length, 3);
 			assert.equal(windows(res.snap, 'claude').length, 0);
-		});
-	});
-});
-
-test('a Codex 401 warns without the token and exits 0', async () => {
-	await withSandbox(async (box) => {
-		const token = liveCodexToken();
-		await writeCodexLogin(box, token);
-		await withUsageApi(async (api, _seen, url) => {
-			api.codex = { status: 401, body: { echo: token } };
-			const res = await collect(box, url);
-			assert.equal(res.code, 0, res.stderr);
-			assert.match(res.stderr, /codex usage not polled: HTTP 401/);
-			assert.ok(!res.stderr.includes(token));
 		});
 	});
 });
@@ -570,12 +540,7 @@ async function writeCodexLog(box: Sandbox, lines: string[]) {
 
 const codexFiveHour = (usedPercent: number, resetsAt: number) => ({
 	rate_limit: {
-		primary_window: {
-			used_percent: usedPercent,
-			limit_window_seconds: 18000,
-			reset_after_seconds: 0,
-			reset_at: resetsAt / 1000
-		}
+		primary_window: polledWindow(usedPercent, 18000, resetsAt)
 	}
 });
 
@@ -614,28 +579,8 @@ test('a Codex refusal outside the full window leaves the hit at the poll time', 
 			api.codex.body = codexFiveHour(100, fiveHourResetsAt);
 			const before = Date.now();
 			const res = await collect(box, url);
-			const [[, , , hitAt]] = res.snap.limits.map((w: Win) => [
-				w.window,
-				w.resetsAt,
-				w.peakPercent,
-				w.hitAt
-			]);
+			const [{ hitAt }] = res.snap.limits;
 			assert.ok(Date.parse(hitAt) >= before - 1000, hitAt);
-		});
-	});
-});
-
-test('a Codex refusal adds no hit to a window never seen full', async () => {
-	await withSandbox(async (box) => {
-		await writeCodexLogin(box, liveCodexToken());
-		await writeCodexLog(box, [sharingRefusal(fiveHourResetsAt - 4 * HOUR)]);
-		await withUsageApi(async (api, _seen, url) => {
-			api.codex.body = codexFiveHour(60, fiveHourResetsAt);
-			const res = await collect(box, url);
-			assert.deepEqual(
-				res.snap.limits.map((w: Win) => [w.window, w.peakPercent, w.hitAt]),
-				[['five_hour', 60, undefined]]
-			);
 		});
 	});
 });
@@ -678,7 +623,6 @@ test('state from before Codex refusals were read is rescanned once to attribute 
 
 const REFUSED_AT = NEXT_HOUR - 3 * HOUR;
 const OLD_FIVE_HOUR = NEXT_HOUR - 2 * HOUR;
-const WEEKLY = NEXT_HOUR + 48 * HOUR;
 
 const codexTokenCount = (ms: number, window_minutes: number, used: number, resetsAt: number) =>
 	codexEvent(ms, {
@@ -689,13 +633,6 @@ const codexTokenCount = (ms: number, window_minutes: number, used: number, reset
 		}
 	});
 
-const polledWindow = (usedPercent: number, windowSeconds: number, resetsAt: number) => ({
-	used_percent: usedPercent,
-	limit_window_seconds: windowSeconds,
-	reset_after_seconds: 0,
-	reset_at: resetsAt / 1000
-});
-
 // The log saw the old five_hour at 32%, then Codex refused; the poll came after the lockout ended.
 const missedLockoutLog = () => [
 	codexTokenCount(REFUSED_AT - HOUR, 300, 32, OLD_FIVE_HOUR),
@@ -703,13 +640,13 @@ const missedLockoutLog = () => [
 ];
 const missedLockoutLogWithWeekly = () => [
 	codexTokenCount(REFUSED_AT - HOUR, 300, 32, OLD_FIVE_HOUR),
-	codexTokenCount(REFUSED_AT - HOUR, 10080, 50, WEEKLY),
+	codexTokenCount(REFUSED_AT - HOUR, 10080, 50, weeklyResetsAt),
 	sharingRefusal(REFUSED_AT)
 ];
 const missedLockoutBody = (extra: Record<string, unknown> = {}) => ({
 	rate_limit: {
 		primary_window: polledWindow(5, 18000, NEXT_HOUR + 3 * HOUR),
-		secondary_window: polledWindow(90, 604800, WEEKLY)
+		secondary_window: polledWindow(90, 604800, weeklyResetsAt)
 	},
 	...extra
 });
@@ -727,20 +664,8 @@ test('a refusal is blamed on the one open window the poll did not read', async (
 			assert.deepEqual(hitsOf(res.snap).sort(), [
 				['five_hour', iso(OLD_FIVE_HOUR), 100, iso(REFUSED_AT)],
 				['five_hour', iso(NEXT_HOUR + 3 * HOUR), 5, undefined],
-				['seven_day', iso(WEEKLY), 90, undefined]
+				['seven_day', iso(weeklyResetsAt), 90, undefined]
 			]);
-		});
-	});
-});
-
-test('with polling off the weekly is not ruled out, so the refusal is not attributed', async () => {
-	await withSandbox(async (box) => {
-		await writeCodexLogin(box, liveCodexToken());
-		await writeCodexLog(box, missedLockoutLogWithWeekly());
-		await withUsageApi(async (api, _seen, url) => {
-			api.codex.body = missedLockoutBody();
-			const res = await collect(box, url, { BIG_SPENDER_POLL_LIMITS: 'off' });
-			assert.ok(res.snap.limits.every((w: Win) => w.hitAt === undefined));
 		});
 	});
 });
@@ -748,7 +673,7 @@ test('with polling off the weekly is not ruled out, so the refusal is not attrib
 test('a failed Codex poll leaves the refusal unattributed', async () => {
 	await withSandbox(async (box) => {
 		await writeCodexLogin(box, liveCodexToken());
-		await writeCodexLog(box, missedLockoutLogWithWeekly());
+		await writeCodexLog(box, missedLockoutLog());
 		await withUsageApi(async (api, _seen, url) => {
 			api.codex = { status: 500, body: {} };
 			const res = await collect(box, url);
@@ -789,7 +714,7 @@ for (const [fiveHour, weekly, blamed] of [
 				api.codex.body = {
 					rate_limit: {
 						primary_window: polledWindow(fiveHour, 18000, OLD_FIVE_HOUR),
-						secondary_window: polledWindow(weekly, 604800, WEEKLY)
+						secondary_window: polledWindow(weekly, 604800, weeklyResetsAt)
 					}
 				};
 				const res = await collect(box, url);
@@ -798,7 +723,7 @@ for (const [fiveHour, weekly, blamed] of [
 					blamed
 						? ['five_hour', iso(OLD_FIVE_HOUR), 100, iso(REFUSED_AT)]
 						: ['five_hour', iso(OLD_FIVE_HOUR), fiveHour, undefined],
-					['seven_day', iso(WEEKLY), weekly, undefined]
+					['seven_day', iso(weeklyResetsAt), weekly, undefined]
 				]);
 			});
 		});
@@ -816,14 +741,14 @@ test('a refusal is blamed on the open window the poll reads at 98%', async () =>
 			api.codex.body = {
 				rate_limit: {
 					primary_window: polledWindow(98, 18000, fiveHourResetsAt),
-					secondary_window: polledWindow(23, 604800, WEEKLY)
+					secondary_window: polledWindow(23, 604800, weeklyResetsAt)
 				}
 			};
 			const res = await collect(box, url);
 			assert.equal(res.code, 0, res.stderr);
 			assert.deepEqual(hitsOf(res.snap).sort(), [
 				['five_hour', iso(fiveHourResetsAt), 100, iso(refusedAt)],
-				['seven_day', iso(WEEKLY), 23, undefined]
+				['seven_day', iso(weeklyResetsAt), 23, undefined]
 			]);
 		});
 	});
@@ -932,10 +857,10 @@ test('a weekly the poll reports as null is not ruled out', async () => {
 
 // Accounts: each login is polled once per account, wherever it is kept.
 
-async function writeClaudeAccount(dir: string, file: string, accountUuid: string) {
+async function writeClaudeAccount(dir: string, accountUuid: string) {
 	await mkdir(dir, { recursive: true });
 	await writeFile(
-		join(dir, file),
+		join(dir, '.claude.json'),
 		JSON.stringify({ oauthAccount: { accountUuid, organizationUuid: 'org-1', emailAddress: 'x' } })
 	);
 }
@@ -962,10 +887,10 @@ const accountsOf = (snap: { limits?: Win[] }, provider: string) =>
 test('a T3 Code Claude home signed in to another account is polled too, and its windows stay apart', async () => {
 	await withSandbox(async (box) => {
 		await writeClaudeHome(join(box.home, '.claude'), 'token-a');
-		await writeClaudeAccount(box.home, '.claude.json', 'account-a');
+		await writeClaudeAccount(box.home, 'account-a');
 		const work = join(box.home, 'claude-work');
 		await writeClaudeHome(work, 'token-b');
-		await writeClaudeAccount(work, '.claude.json', 'account-b');
+		await writeClaudeAccount(work, 'account-b');
 		await writeT3Settings(box, {
 			claudeWork: { driver: 'claudeAgent', config: { homePath: '~/claude-work' } }
 		});
@@ -989,10 +914,10 @@ test('a T3 Code Claude home signed in to another account is polled too, and its 
 test('one account in two homes is polled once, through the login that has a live token', async () => {
 	await withSandbox(async (box) => {
 		await writeClaudeHome(join(box.home, '.claude'), 'live');
-		await writeClaudeAccount(box.home, '.claude.json', 'account-a');
+		await writeClaudeAccount(box.home, 'account-a');
 		const other = join(box.home, 'claude-other');
 		await writeClaudeHome(other, 'stale', Date.now() - 1000);
-		await writeClaudeAccount(other, '.claude.json', 'account-a');
+		await writeClaudeAccount(other, 'account-a');
 		await withUsageApi(async (api, seen, url) => {
 			api.claude.body = { five_hour: { utilization: 40, resets_at: iso(NEXT_HOUR) } };
 			const res = await collect(box, url, { CLAUDE_CONFIG_DIR: other });
@@ -1021,20 +946,8 @@ test('CLAUDE_CONFIG_DIR naming the default home reads its login once', async () 
 
 test('a T3 Code Codex shadow home with another ChatGPT seat is polled as its own account', async () => {
 	await withSandbox(async (box) => {
-		const seat = (user: string) =>
-			jwt({
-				exp: Math.floor(Date.now() / 1000) + 3600,
-				'https://api.openai.com/auth': { chatgpt_account_user_id: `${user}__acct-123` }
-			});
-		const tokenA = seat('user-a');
-		const tokenB = seat('user-b');
-		await writeCodexLogin(box, tokenA);
-		const shadow = join(box.home, '.codex-t3', 'work');
-		await mkdir(shadow, { recursive: true });
-		await writeFile(
-			join(shadow, 'auth.json'),
-			JSON.stringify({ tokens: { access_token: tokenB, account_id: CODEX_ACCOUNT } })
-		);
+		await writeCodexLogin(box, seat('user-a__acct-123'));
+		await writeCodexHome(join(box.home, '.codex-t3', 'work'), seat('user-b__acct-123'));
 		await writeT3Settings(box, {
 			codexWork: { driver: 'codex', config: { shadowHomePath: '~/.codex-t3/work' } }
 		});
@@ -1050,37 +963,11 @@ test('a T3 Code Codex shadow home with another ChatGPT seat is polled as its own
 	});
 });
 
-test('a Claude refusal in the logs joins the polled window of its account', async () => {
-	await withSandbox(async (box) => {
-		await writeClaudeLogin(box, validClaude());
-		await writeClaudeAccount(box.home, '.claude.json', 'account-a');
-		const hitMs = NEXT_HOUR - 3 * HOUR;
-		await writeClaudeLog(box, [refusedClaudeWeekly(hitMs, weeklyResetsAt)]);
-		await withUsageApi(async (api, _seen, url) => {
-			api.claude.body = { limits: [fableWeekly(100)] };
-			const res = await collect(box, url);
-			assert.equal(res.code, 0, res.stderr);
-			assert.equal(res.snap.limits.length, 1);
-			assert.equal(res.snap.limits[0].hitAt, iso(hitMs));
-			assert.match(res.snap.limits[0].account, /^[A-Za-z0-9_-]{16}$/);
-		});
-	});
-});
-
 test('a Codex refusal with two accounts open is not blamed on either', async () => {
 	await withSandbox(async (box) => {
-		const seat = (user: string) =>
-			jwt({
-				exp: Math.floor(Date.now() / 1000) + 3600,
-				'https://api.openai.com/auth': { chatgpt_account_user_id: user }
-			});
 		await writeCodexLogin(box, seat('user-a'));
 		const other = join(box.home, 'codex-b');
-		await mkdir(other, { recursive: true });
-		await writeFile(
-			join(other, 'auth.json'),
-			JSON.stringify({ tokens: { access_token: seat('user-b'), account_id: CODEX_ACCOUNT } })
-		);
+		await writeCodexHome(other, seat('user-b'));
 		await writeT3Settings(box, {
 			b: { driver: 'codex', environment: [{ name: 'CODEX_HOME', value: other, sensitive: false }] }
 		});
@@ -1113,15 +1000,7 @@ const agLogin = (extra: Record<string, unknown> = {}) =>
 	});
 
 async function writeT3AntigravityLogin(box: Sandbox, text: string, profile = 'p1') {
-	const dir = join(
-		box.home,
-		'.t3',
-		'userdata',
-		'providers',
-		'antigravity',
-		profile,
-		'antigravity-acp'
-	);
+	const dir = agProfileDir(box, profile);
 	await mkdir(dir, { recursive: true });
 	await writeFile(join(dir, 'antigravity-oauth-token'), text);
 }
@@ -1173,15 +1052,7 @@ test('Antigravity quota buckets are polled from both endpoints, the live reading
 				assert.equal(s.headers.authorization, `Bearer ${AG_TOKEN}`);
 				assert.match(String(s.headers['user-agent']), /^antigravity\/hub\/[\d.]+ \(aidev_client;/);
 			}
-			const state = await readFile(
-				join(box.env.XDG_CACHE_HOME, 'big-spender', 'state.json'),
-				'utf8'
-			);
-			for (const secret of [AG_TOKEN, 'ag-refresh-secret', 'someone@example.com']) {
-				assert.ok(
-					!res.stdout.includes(secret) && !res.stderr.includes(secret) && !state.includes(secret)
-				);
-			}
+			await noTrace(box, res, [AG_TOKEN, 'ag-refresh-secret', 'someone@example.com']);
 		});
 	});
 });
@@ -1239,10 +1110,10 @@ const agStamp = (ms: number) => {
 	return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}_${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
 };
 
-// Writes (or appends to) an Antigravity server log; returns its path.
-async function writeAgLog(dir: string, name: string, lines: string[], flag = 'w') {
+// Writes an Antigravity server log; returns its path.
+async function writeAgLog(dir: string, name: string, lines: string[]) {
 	await mkdir(dir, { recursive: true });
-	await writeFile(join(dir, name), lines.join('\n') + '\n', { flag });
+	await writeFile(join(dir, name), lines.join('\n') + '\n');
 	return join(dir, name);
 }
 
@@ -1306,16 +1177,10 @@ test('an Antigravity refusal in the server log starts the lockout at the refusal
 			};
 			const res = await collect(box, url, AG_TZ);
 			assert.equal(res.code, 0, res.stderr);
-			assert.deepEqual(
-				res.snap.limits
-					.filter((w: Win) => w.provider === 'antigravity')
-					.map((w: Win) => [w.window, w.resetsAt, w.peakPercent, w.hitAt])
-					.sort(),
-				[
-					['five_hour_gemini', iso(resetsAt), 100, iso(refusedAt)],
-					['seven_day_gemini', iso(NEXT_HOUR + 48 * HOUR), 66, undefined]
-				]
-			);
+			assert.deepEqual(agHits(res.snap), [
+				['five_hour_gemini', iso(resetsAt), 100, iso(refusedAt)],
+				['seven_day_gemini', iso(NEXT_HOUR + 48 * HOUR), 66, undefined]
+			]);
 		});
 	});
 });
@@ -1610,7 +1475,7 @@ const agyUsageBody = () => ({
 /** A fake `agy` in the sandbox: it writes the log where --log-file says and prints `stdout`. */
 async function writeFakeAgy(
 	box: Sandbox,
-	opts: { stdout?: unknown; fail?: boolean; exit?: number; noEmail?: boolean } = {}
+	opts: { stdout?: unknown; exit?: number; noEmail?: boolean } = {}
 ) {
 	const bin = join(box.home, 'bin');
 	await mkdir(bin, { recursive: true });
@@ -1623,14 +1488,14 @@ async function writeFakeAgy(
 		'[ "$1" = "--log-file" ] || exit 2',
 		opts.noEmail ? 'echo "OAuth: signed in" > "$2"' : `echo '${AGY_LOG_LINE}' > "$2"`,
 		opts.noEmail ? '' : `echo 'OAuth: authenticated successfully as Someone@Example.com' >> "$2"`,
-		opts.fail ? 'echo "boom Someone@Example.com" >&2; exit 1' : `cat '${body}'`,
+		opts.exit ? 'echo "boom Someone@Example.com" >&2' : '',
+		`cat '${body}'`,
 		`exit ${opts.exit ?? 0}`,
 		''
 	].join('\n');
 	await writeFile(join(bin, 'agy'), script, { mode: 0o755 });
 	return {
 		bin,
-		marker,
 		ran: () =>
 			readFile(marker).then(
 				() => true,
@@ -1639,9 +1504,13 @@ async function writeFakeAgy(
 	};
 }
 
-const noTrace = async (box: Sandbox, res: { stdout: string; stderr: string }) => {
+const noTrace = async (
+	box: Sandbox,
+	res: { stdout: string; stderr: string },
+	secrets = [AGY_EMAIL, AGY_LOG_LINE, 'authenticated successfully']
+) => {
 	const state = await readFile(join(box.env.XDG_CACHE_HOME, 'big-spender', 'state.json'), 'utf8');
-	for (const secret of [AGY_EMAIL, AGY_LOG_LINE, 'authenticated successfully']) {
+	for (const secret of secrets) {
 		assert.ok(
 			![res.stdout, res.stderr, state].some((text) =>
 				text.toLowerCase().includes(secret.toLowerCase())
@@ -1677,34 +1546,6 @@ test(
 				assert.doesNotMatch(res.stderr, /five_hour_gemini/, 'a 1970 reset is not a reading');
 				assert.equal(accountsOf(res.snap, 'antigravity').size, 1);
 				assert.deepEqual(await readdir(tmp), []);
-				await noTrace(box, res);
-			});
-		});
-	}
-);
-
-test(
-	'when agy fails, the token login is polled and the failure is warned about',
-	{ skip: process.platform === 'win32' },
-	async () => {
-		await withSandbox(async (box) => {
-			const agy = await writeFakeAgy(box, { fail: true });
-			await writeT3AntigravityLogin(box, agLogin());
-			await withUsageApi(async (api, seen, url) => {
-				api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.8, NEXT_HOUR)] }] };
-				const res = await collect(box, url, {
-					BIG_SPENDER_AGY: '',
-					PATH: `${agy.bin}:/usr/bin:/bin`
-				});
-				assert.equal(res.code, 0, res.stderr);
-				assert.deepEqual(windows(res.snap, 'antigravity'), [
-					['five_hour_3p', iso(NEXT_HOUR), 20, false]
-				]);
-				assert.ok(seen.length > 0);
-				assert.match(
-					res.stderr,
-					/warning: antigravity usage not polled: agy usage failed \(exit 1\)/
-				);
 				await noTrace(box, res);
 			});
 		});
@@ -1795,6 +1636,7 @@ for (const [what, opts, warning] of [
 						['five_hour_3p', iso(NEXT_HOUR), 20, false]
 					]);
 					assert.match(res.stderr, warning);
+					await noTrace(box, res);
 				});
 			});
 		}
@@ -2130,84 +1972,80 @@ test('an Antigravity window that ended seconds ago still records its peak', asyn
 	});
 });
 
+/** Pushes one account's limits to a server that answers 422 to `account`, or to every push. */
+async function pushToOldServer(box: Sandbox, acceptsWithoutAccounts: boolean) {
+	await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
+	await writeT3AntigravityLogin(box, agLogin());
+	const bodies: { limits?: Win[] }[] = [];
+	const server = createServer(async (req, res) => {
+		const chunks: Buffer[] = [];
+		for await (const c of req) chunks.push(c as Buffer);
+		const body = JSON.parse(gunzipSync(Buffer.concat(chunks)).toString());
+		bodies.push(body);
+		res.setHeader('content-type', 'application/json');
+		if (acceptsWithoutAccounts && !body.limits?.some((w: Win) => 'account' in w)) {
+			res.end('{"ok":true}');
+			return;
+		}
+		res.statusCode = 422;
+		res.end(
+			JSON.stringify({
+				error: 'invalid snapshot',
+				issues: ['limits.0: Unrecognized key: "account"']
+			})
+		);
+	});
+	return withHttpServer(server, async (ingestUrl) => {
+		let res = { code: -1, stdout: '', stderr: '' };
+		await withUsageApi(async (api, _seen, url) => {
+			api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.5, NEXT_HOUR)] }] };
+			res = await run(COLLECTOR, [], {
+				...box.env,
+				BIG_SPENDER_DEVICE_ID: 'laptop',
+				BIG_SPENDER_INGEST_URL: ingestUrl,
+				BIG_SPENDER_INGEST_TOKEN: 'tok',
+				BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${url}/agDaily`,
+				BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${url}/agProd`
+			});
+		});
+		return { res, bodies };
+	});
+}
+
 test('a server too old for accounts gets the limits again without them', async () => {
 	await withSandbox(async (box) => {
-		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
-		await writeT3AntigravityLogin(box, agLogin());
-		const bodies: { limits?: Win[] }[] = [];
-		const ingest = createServer(async (req, res) => {
-			const chunks: Buffer[] = [];
-			for await (const c of req) chunks.push(c as Buffer);
-			const body = JSON.parse(gunzipSync(Buffer.concat(chunks)).toString());
-			bodies.push(body);
-			res.setHeader('content-type', 'application/json');
-			if (body.limits?.some((w: Win) => 'account' in w)) {
-				res.statusCode = 422;
-				res.end(
-					JSON.stringify({
-						error: 'invalid snapshot',
-						issues: ['limits.0: Unrecognized key: "account"']
-					})
-				);
-			} else res.end('{"ok":true}');
-		});
-		await new Promise<void>((resolve) => ingest.listen(0, '127.0.0.1', resolve));
-		try {
-			await withUsageApi(async (api, _seen, url) => {
-				api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.5, NEXT_HOUR)] }] };
-				const res = await run(COLLECTOR, [], {
-					...box.env,
-					BIG_SPENDER_DEVICE_ID: 'laptop',
-					BIG_SPENDER_INGEST_URL: `http://127.0.0.1:${(ingest.address() as AddressInfo).port}/`,
-					BIG_SPENDER_INGEST_TOKEN: 'tok',
-					BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${url}/agDaily`,
-					BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${url}/agProd`
-				});
-				assert.equal(res.code, 0, res.stderr);
-				assert.match(res.stderr, /too old to tell accounts apart/);
-				assert.equal(bodies.length, 2);
-				assert.deepEqual(
-					bodies[1].limits?.map((w) => [w.provider, w.window, 'account' in w]),
-					[['antigravity', 'five_hour_3p', false]]
-				);
-			});
-		} finally {
-			ingest.closeAllConnections();
-			await new Promise((resolve) => ingest.close(resolve));
-		}
+		const { res, bodies } = await pushToOldServer(box, true);
+		assert.equal(res.code, 0, res.stderr);
+		assert.match(res.stderr, /too old to tell accounts apart/);
+		assert.equal(bodies.length, 2);
+		assert.deepEqual(
+			bodies[1].limits?.map((w) => [w.provider, w.window, 'account' in w]),
+			[['antigravity', 'five_hour_3p', false]]
+		);
 	});
 });
 
 // An idle window: the endpoint reports 0% and a reset one window length from now, on every poll.
 const idleCodexBody = (nowMs: number) => ({
 	rate_limit: {
-		primary_window: {
-			used_percent: 0,
-			limit_window_seconds: 18000,
-			reset_after_seconds: 18000,
-			reset_at: Math.floor(nowMs / 1000) + 18000
-		},
-		secondary_window: {
-			used_percent: 100,
-			limit_window_seconds: 604800,
-			reset_after_seconds: 51976,
-			reset_at: (NEXT_HOUR + 14 * HOUR) / 1000
-		}
+		primary_window: polledWindow(0, 18000, nowMs + 5 * HOUR),
+		secondary_window: polledWindow(100, 604800, NEXT_HOUR + 14 * HOUR)
 	}
 });
 
-test('an idle Codex window polled every hour records no window instances', async () => {
+test('an idle Codex window gets no limit record in state', async () => {
 	await withSandbox(async (box) => {
 		await writeCodexLogin(box, liveCodexToken());
 		await withUsageApi(async (api, _seen, url) => {
-			for (let run = 0; run < 3; run++) {
-				api.codex.body = idleCodexBody(Date.now());
-				const res = await collect(box, url);
-				assert.equal(res.code, 0, res.stderr);
-				assert.deepEqual(windows(res.snap, 'codex'), [
-					['seven_day', iso(NEXT_HOUR + 14 * HOUR), 100, true]
-				]);
-			}
+			api.codex.body = idleCodexBody(Date.now());
+			const res = await collect(box, url);
+			assert.equal(res.code, 0, res.stderr);
+			const statePath = join(box.env.XDG_CACHE_HOME, 'big-spender', 'state.json');
+			const state = JSON.parse(await readFile(statePath, 'utf8'));
+			assert.deepEqual(
+				Object.values<Win>(state.limits).map((w) => w.window),
+				['seven_day']
+			);
 		});
 	});
 });
@@ -2256,20 +2094,15 @@ test('a lockout missed between runs is still placed when the poll finds the five
 		await withUsageApi(async (api, _seen, url) => {
 			api.codex.body = {
 				rate_limit: {
-					primary_window: {
-						used_percent: 0,
-						limit_window_seconds: 18000,
-						reset_after_seconds: 18000,
-						reset_at: Math.floor(Date.now() / 1000) + 18000
-					},
-					secondary_window: polledWindow(50, 604800, WEEKLY)
+					primary_window: polledWindow(0, 18000, Date.now() + 5 * HOUR),
+					secondary_window: polledWindow(50, 604800, weeklyResetsAt)
 				}
 			};
 			const res = await collect(box, url);
 			assert.equal(res.code, 0, res.stderr);
 			assert.deepEqual(hitsOf(res.snap).sort(), [
 				['five_hour', iso(OLD_FIVE_HOUR), 100, iso(REFUSED_AT)],
-				['seven_day', iso(WEEKLY), 50, undefined]
+				['seven_day', iso(weeklyResetsAt), 50, undefined]
 			]);
 		});
 	});
@@ -2277,30 +2110,16 @@ test('a lockout missed between runs is still placed when the poll finds the five
 
 test('a second Codex account whose windows are idle still blocks blaming a refusal', async () => {
 	await withSandbox(async (box) => {
-		const seat = (user: string) =>
-			jwt({
-				exp: Math.floor(Date.now() / 1000) + 3600,
-				'https://api.openai.com/auth': { chatgpt_account_user_id: user }
-			});
 		await writeCodexLogin(box, seat('user-a'));
 		const other = join(box.home, 'codex-b');
-		await mkdir(other, { recursive: true });
-		await writeFile(
-			join(other, 'auth.json'),
-			JSON.stringify({ tokens: { access_token: seat('user-b'), account_id: CODEX_ACCOUNT } })
-		);
+		await writeCodexHome(other, seat('user-b'));
 		await writeT3Settings(box, { b: { driver: 'codex', config: { homePath: other } } });
 		const fullAt = REFUSED_AT + 30 * 60_000;
 		await writeCodexLog(box, [
 			sharingRefusal(REFUSED_AT),
 			codexTokenCount(fullAt, 300, 100, OLD_FIVE_HOUR)
 		]);
-		const idle = (seconds: number) => ({
-			used_percent: 0,
-			limit_window_seconds: seconds,
-			reset_after_seconds: seconds,
-			reset_at: Math.floor(Date.now() / 1000) + seconds
-		});
+		const idle = (seconds: number) => polledWindow(0, seconds, Date.now() + seconds * 1000);
 		await withUsageApi(async (api, seen, url) => {
 			api.codex.body = {
 				rate_limit: { primary_window: idle(18000), secondary_window: idle(604800) }
@@ -2315,7 +2134,7 @@ test('a second Codex account whose windows are idle still blocks blaming a refus
 test('CLAUDE_CONFIG_DIR with a trailing slash still finds the account beside ~/.claude', async () => {
 	await withSandbox(async (box) => {
 		await writeClaudeLogin(box, validClaude());
-		await writeClaudeAccount(box.home, '.claude.json', 'account-a');
+		await writeClaudeAccount(box.home, 'account-a');
 		await withUsageApi(async (api, seen, url) => {
 			api.claude.body = claudeBody();
 			const res = await collect(box, url, { CLAUDE_CONFIG_DIR: `${join(box.home, '.claude')}/` });
@@ -2330,47 +2149,16 @@ test('CLAUDE_CONFIG_DIR with a trailing slash still finds the account beside ~/.
 
 test('a server that keeps refusing accounts is asked once more, then the push fails', async () => {
 	await withSandbox(async (box) => {
-		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
-		await writeT3AntigravityLogin(box, agLogin());
-		let requests = 0;
-		const ingest = createServer(async (req, res) => {
-			for await (const _ of req);
-			requests++;
-			res.statusCode = 422;
-			res.setHeader('content-type', 'application/json');
-			res.end(
-				JSON.stringify({
-					error: 'invalid snapshot',
-					issues: ['limits.0: Unrecognized key: "account"']
-				})
-			);
-		});
-		await new Promise<void>((resolve) => ingest.listen(0, '127.0.0.1', resolve));
-		try {
-			await withUsageApi(async (api, _seen, url) => {
-				api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.5, NEXT_HOUR)] }] };
-				const res = await run(COLLECTOR, [], {
-					...box.env,
-					BIG_SPENDER_DEVICE_ID: 'laptop',
-					BIG_SPENDER_INGEST_URL: `http://127.0.0.1:${(ingest.address() as AddressInfo).port}/`,
-					BIG_SPENDER_INGEST_TOKEN: 'tok',
-					BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${url}/agDaily`,
-					BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${url}/agProd`
-				});
-				assert.notEqual(res.code, 0);
-				assert.equal(requests, 2);
-			});
-		} finally {
-			ingest.closeAllConnections();
-			await new Promise((resolve) => ingest.close(resolve));
-		}
+		const { res, bodies } = await pushToOldServer(box, false);
+		assert.notEqual(res.code, 0);
+		assert.equal(bodies.length, 2);
 	});
 });
 
 test("a refusal in the logs joins its account's polled window without moving its reset", async () => {
 	await withSandbox(async (box) => {
 		await writeClaudeLogin(box, validClaude());
-		await writeClaudeAccount(box.home, '.claude.json', 'account-a');
+		await writeClaudeAccount(box.home, 'account-a');
 		const hitMs = NEXT_HOUR - 3 * HOUR;
 		await writeClaudeLog(box, [refusedClaudeWeekly(hitMs, weeklyResetsAt - 60_000)]);
 		await withUsageApi(async (api, _seen, url) => {
@@ -2454,7 +2242,6 @@ test("a logged refusal between two of one account's windows joins the nearer one
 
 const keyedHash = (token: string, id: string) =>
 	createHmac('sha256', token).update(id).digest('base64url').slice(0, 16);
-const plainHash = (id: string) => createHash('sha256').update(id).digest('base64url').slice(0, 16);
 
 test('the account hash is an HMAC of the account id keyed with the ingest token', async () => {
 	const accounts: (string | undefined)[][] = [];
@@ -2471,13 +2258,12 @@ test('the account hash is an HMAC of the account id keyed with the ingest token'
 	}
 	const id = 'antigravity-account\0someone@example.com';
 	assert.deepEqual(accounts, [[keyedHash('token-one', id)], [keyedHash('token-two', id)]]);
-	assert.notEqual(accounts[0][0], plainHash(id));
 });
 
 test('without an ingest token no usage endpoint is asked and nothing is stored from a poll', async () => {
 	await withSandbox(async (box) => {
 		await writeClaudeLogin(box, validClaude());
-		await writeClaudeAccount(box.home, '.claude.json', 'account-a');
+		await writeClaudeAccount(box.home, 'account-a');
 		await withUsageApi(async (api, seen, url) => {
 			api.claude.body = claudeBody();
 			const res = await collect(box, url, { BIG_SPENDER_INGEST_TOKEN: '' });

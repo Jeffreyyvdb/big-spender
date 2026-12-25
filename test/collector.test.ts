@@ -3,15 +3,20 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises';
-import type { AddressInfo } from 'node:net';
 import { basename, join } from 'node:path';
 import { createServer } from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { createBigSpender } from '../src/server/index.ts';
 import { usageSnapshotSchema } from '../src/schema.ts';
-import { createHttpServer } from '../src/serve.ts';
-import { run, seedPricing, withSandbox, withTempDir, type Sandbox } from './helpers.ts';
+import {
+	run,
+	seedPricing,
+	withHttpServer,
+	withIngest,
+	withSandbox,
+	withTempDir,
+	type Sandbox
+} from './helpers.ts';
 
 const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 
@@ -42,12 +47,7 @@ test('the device id is read from the new name, then the legacy one', async () =>
 test('a legacy env file still posts to a server', async () => {
 	await withSandbox(async ({ env }) => {
 		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
-		const dataDir = join(env.HOME, 'data');
-		const bs = createBigSpender({ dataDir, ingestToken: 'tok', devices: { devices: {} } });
-		const server = createHttpServer(bs);
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
-			const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/usage/ingest`;
+		await withIngest({ home: env.HOME }, async (url, dataDir) => {
 			const configDir = join(env.XDG_CONFIG_HOME, 'big-spender');
 			await mkdir(configDir, { recursive: true });
 			const envFile = (prefix: string) =>
@@ -72,10 +72,7 @@ test('a legacy env file still posts to a server', async () => {
 			assert.equal(refused.code, 1);
 			assert.match(refused.stderr, /HTTP 401/);
 			assert.doesNotMatch(refused.stderr, /wrong/);
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+		});
 	});
 });
 
@@ -137,12 +134,11 @@ test('help and unknown arguments stop before any state is written or anything is
 			req.resume();
 			req.on('end', () => res.end('{"result":"stored"}'));
 		});
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
+		await withHttpServer(server, async (base) => {
 			const ready = {
 				...env,
 				BIG_SPENDER_DEVICE_ID: 'laptop',
-				BIG_SPENDER_INGEST_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+				BIG_SPENDER_INGEST_URL: base,
 				BIG_SPENDER_INGEST_TOKEN: 'tok',
 				BIG_SPENDER_POLL_LIMITS: 'off'
 			};
@@ -159,22 +155,14 @@ test('help and unknown arguments stop before any state is written or anything is
 			}
 			assert.equal(posts, 0, 'nothing was posted');
 			assert.ok(!existsSync(join(cacheDir, 'state.json')), 'no state was written');
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+		});
 	});
 });
 
 test('a token that cannot go in an HTTP header fails at once and is never printed', async () => {
 	await withSandbox(async ({ env }) => {
 		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
-		const dataDir = join(env.HOME, 'data');
-		const bs = createBigSpender({ dataDir, ingestToken: 'tok', devices: { devices: {} } });
-		const server = createHttpServer(bs);
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
-			const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/usage/ingest`;
+		await withIngest({ home: env.HOME }, async (url, dataDir) => {
 			const configDir = join(env.XDG_CONFIG_HOME, 'big-spender');
 			await mkdir(configDir, { recursive: true });
 			const base = { ...env, BIG_SPENDER_DEVICE_ID: 'laptop', BIG_SPENDER_INGEST_URL: url };
@@ -200,10 +188,7 @@ test('a token that cannot go in an HTTP header fails at once and is never printe
 			const padded = await run(COLLECTOR, [], { ...base, BIG_SPENDER_INGEST_TOKEN: ' tok\n' });
 			assert.equal(padded.code, 0, padded.stderr);
 			assert.equal(existsSync(join(dataDir, 'laptop.json')), true);
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+		});
 	});
 });
 
@@ -281,27 +266,7 @@ test('a file that a default path and an override both reach goes to the provider
 		// $CLAUDE_CONFIG_DIR/projects is HOME, so it also reaches HOME/.codex/sessions.
 		const projects = join(home, 'projects');
 		const dir = join(projects, '.codex', 'sessions', '2026', '11', '19');
-		await mkdir(dir, { recursive: true });
-		const ts = new Date(Date.now() - HOUR_MS).toISOString();
-		const lines = [
-			{ timestamp: ts, type: 'session_meta', payload: { id: 'codex-session' } },
-			{ timestamp: ts, type: 'turn_context', payload: { model: 'gpt-test' } },
-			{
-				timestamp: ts,
-				type: 'event_msg',
-				payload: {
-					type: 'token_count',
-					info: {
-						total_token_usage: { total_tokens: 250 },
-						last_token_usage: { input_tokens: 200, cached_input_tokens: 0, output_tokens: 50 }
-					}
-				}
-			}
-		];
-		await writeFile(
-			join(dir, 'rollout-2026-11-19T00-00-00-00000000-0000-0000-0000-000000000001.jsonl'),
-			lines.map((l) => `${JSON.stringify(l)}\n`).join('')
-		);
+		await writeCodexRollout(dir, 200);
 		const res = await run(COLLECTOR, ['--dry-run'], {
 			...env,
 			HOME: projects,
@@ -458,10 +423,8 @@ test('a Codex session archived after it was counted is not counted again', async
 const iso = (ms: number) => new Date(ms).toISOString();
 const HOUR = 3_600_000;
 
-type Fixture = { claude: string; codex: string; resets: Record<string, number> };
-
 /** Logs with limit lines. Times are relative to now so they stay inside the 90-day window. */
-async function writeLimitLogs(home: string): Promise<Fixture> {
+async function writeLimitLogs(home: string) {
 	const hourStart = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
 	const t = (hoursAgo: number, extraMs = 0) => hourStart - hoursAgo * HOUR_MS + extraMs;
 	const fiveHourReset = t(-2);
@@ -550,14 +513,10 @@ async function writeLimitLogs(home: string): Promise<Fixture> {
 		codexLines.join('\n') + '\n'
 	);
 	return {
-		claude: '',
-		codex: '',
-		resets: {
-			fiveHour: fiveHourReset,
-			weekly: weeklyReset,
-			codexFive: Math.floor(t(-1) / 60_000) * 60_000,
-			codexWeekly: Math.floor(codexWeekly / 60_000) * 60_000
-		}
+		fiveHour: fiveHourReset,
+		weekly: weeklyReset,
+		codexFive: Math.floor(t(-1) / 60_000) * 60_000,
+		codexWeekly: Math.floor(codexWeekly / 60_000) * 60_000
 	};
 }
 
@@ -575,7 +534,7 @@ const usageOf = (snap: { hourly: unknown[]; sessionsTotal: number }) => ({
 test('limit windows are collected from Claude rejections and Codex rate limits', async () => {
 	await withSandbox(async ({ home, env }) => {
 		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
-		const f = await writeLimitLogs(home);
+		const resets = await writeLimitLogs(home);
 		const snap = await dryRun(env);
 
 		const summary = (snap.limits as Array<Record<string, unknown>>).map((w) => ({
@@ -589,28 +548,28 @@ test('limit windows are collected from Claude rejections and Codex rate limits',
 			{
 				provider: 'codex',
 				window: 'five_hour',
-				resetsAt: iso(f.resets.codexFive),
+				resetsAt: iso(resets.codexFive),
 				peakPercent: 100,
 				hit: true
 			},
 			{
 				provider: 'claude',
 				window: 'five_hour',
-				resetsAt: iso(f.resets.fiveHour),
+				resetsAt: iso(resets.fiveHour),
 				peakPercent: 100,
 				hit: true
 			},
 			{
 				provider: 'claude',
 				window: 'seven_day',
-				resetsAt: iso(f.resets.weekly),
+				resetsAt: iso(resets.weekly),
 				peakPercent: 100,
 				hit: true
 			},
 			{
 				provider: 'codex',
 				window: 'seven_day',
-				resetsAt: iso(f.resets.codexWeekly),
+				resetsAt: iso(resets.codexWeekly),
 				peakPercent: 66.5,
 				hit: false
 			}
@@ -1016,13 +975,11 @@ test('a server too old for limits gets the snapshot again without them', async (
 				);
 			} else res.end('{"ok":true}');
 		});
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
-			const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+		await withHttpServer(server, async (base) => {
 			const res = await run(COLLECTOR, [], {
 				...env,
 				BIG_SPENDER_DEVICE_ID: 'laptop',
-				BIG_SPENDER_INGEST_URL: url,
+				BIG_SPENDER_INGEST_URL: base,
 				BIG_SPENDER_INGEST_TOKEN: 'tok'
 			});
 			assert.equal(res.code, 0, res.stderr);
@@ -1030,10 +987,7 @@ test('a server too old for limits gets the snapshot again without them', async (
 			assert.equal(bodies.length, 2);
 			assert.equal('limits' in bodies[1], false);
 			assert.deepEqual(usageOf(bodies[1] as never), usageOf(bodies[0] as never));
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+		});
 	});
 });
 
@@ -1048,8 +1002,7 @@ test('with BIG_SPENDER_LOCAL_DIR the snapshot is written to the inbox and nothin
 			req.resume();
 			req.on('end', () => res.end('{}'));
 		});
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
+		await withHttpServer(server, async () => {
 			const dir = join(home, 'data');
 			const local = {
 				...env,
@@ -1076,9 +1029,6 @@ test('with BIG_SPENDER_LOCAL_DIR the snapshot is written to the inbox and nothin
 			assert.equal((await run(COLLECTOR, [], local)).code, 0);
 			assert.deepEqual(await readdir(inbox), files);
 			assert.equal(requests, 0);
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+		});
 	});
 });

@@ -42,14 +42,20 @@ const packument = (releases: Release[]) => ({
 	)
 });
 
-/** A fake npx that appends its argv, one JSON line per call, to a file next to it. */
+/** A fake npx that appends its argv as a JSON line to one file and BIG_SPENDER_UPDATING to another. */
 async function fakeNpx(box: Sandbox, exitCode = 0) {
 	const calls = join(box.home, 'npx-calls');
 	const npx = join(box.home, 'fake-npx');
+	const updating = join(box.home, 'npx-updating');
 	await rm(calls, { force: true });
 	await writeFile(
 		npx,
-		`#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nprocess.exitCode = ${exitCode};\n`
+		`#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+appendFileSync(${JSON.stringify(updating)}, (process.env.BIG_SPENDER_UPDATING ?? 'unset') + '\\n');
+process.exitCode = ${exitCode};
+`
 	);
 	await chmod(npx, 0o755);
 	const read = async () =>
@@ -173,13 +179,18 @@ test('a registry error exits 1 with one line and runs nothing', async () => {
 
 test('big-spender update runs the bundled updater and returns its exit code', async () => {
 	await withSandbox(async (box) => {
+		const { npx } = await fakeNpx(box, 3);
 		await withRegistry(
-			() => ({ status: 500, body: {} }),
+			() => ({ status: 200, body: packument([{ version: '9.0.0', ageDays: 5 }]) }),
 			async (registry) => {
 				const { ctx } = harness(box, {
-					env: { BIG_SPENDER_REGISTRY: registry, PATH: process.env.PATH ?? '' }
+					env: {
+						BIG_SPENDER_REGISTRY: registry,
+						BIG_SPENDER_NPX: npx,
+						PATH: process.env.PATH ?? ''
+					}
 				});
-				assert.equal(await main(['update'], ctx), 1);
+				assert.equal(await main(['update'], ctx), 3);
 			}
 		);
 	});
@@ -187,27 +198,11 @@ test('big-spender update runs the bundled updater and returns its exit code', as
 
 test('the install it starts is marked as the update job only when the job started the updater', async () => {
 	await withSandbox(async (box) => {
-		const seen = join(box.home, 'seen');
-		const npx = join(box.home, 'env-npx');
-		await writeFile(
-			npx,
-			`#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(seen)}, (process.env.BIG_SPENDER_UPDATING ?? 'unset') + '\\n');\n`
-		);
-		await chmod(npx, 0o755);
-		await withRegistry(
-			() => ({ status: 200, body: packument([{ version: '9.0.0', ageDays: 5 }]) }),
-			async (registry) => {
-				const env = {
-					...box.env,
-					PATH: process.env.PATH ?? '',
-					BIG_SPENDER_REGISTRY: registry,
-					BIG_SPENDER_NPX: npx
-				};
-				assert.equal((await run(UPDATER, [], env)).code, 0);
-				assert.equal((await run(UPDATER, [], { ...env, BIG_SPENDER_UPDATING: '1' })).code, 0);
-			}
-		);
-		assert.equal(await readFile(seen, 'utf8'), 'unset\n1\n');
+		const releases = [{ version: '9.0.0', ageDays: 5 }];
+		assert.equal((await update(box, null, releases)).code, 0);
+		const job = { ...box, env: { ...box.env, BIG_SPENDER_UPDATING: '1' } };
+		assert.equal((await update(job, null, releases)).code, 0);
+		assert.equal(await readFile(join(box.home, 'npx-updating'), 'utf8'), 'unset\n1\n');
 	});
 });
 

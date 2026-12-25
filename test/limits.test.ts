@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { mergeSnapshots } from '../src/history.ts';
 import { limitHits, mergeLimits, summarizeLimits } from '../src/limits.ts';
@@ -13,7 +12,7 @@ import {
 } from '../src/schema.ts';
 import { createHttpServer } from '../src/serve.ts';
 import { createBigSpender } from '../src/server/index.ts';
-import { snapshot, withTempDir } from './helpers.ts';
+import { snapshot, withHttpServer, withTempDir } from './helpers.ts';
 
 const TOKEN = 'secret-token';
 const DEVICES = { devices: {}, unknownDevices: 'by-id' as const };
@@ -122,13 +121,13 @@ test('a server rejects an unknown key inside a window', async () => {
 const NOW = Date.parse('2026-11-14T22:30:00Z');
 const DAY = 86_400_000;
 
-async function limitsOf(windows: Record<string, LimitWindow[]>, now = NOW) {
+async function limitsOf(windows: Record<string, LimitWindow[]>) {
 	return withTempDir(async (dir) => {
 		const bs = createBigSpender({ dataDir: dir, ingestToken: TOKEN, devices: DEVICES });
 		for (const [device, limits] of Object.entries(windows)) {
 			assert.equal((await ingest(bs, withLimits(device, limits))).status, 200);
 		}
-		return { limits: await bs.limits(now), summary: await bs.summary(now) };
+		return { limits: await bs.limits(NOW), summary: await bs.summary(NOW) };
 	});
 }
 
@@ -177,16 +176,13 @@ test('limits() shows a window that resets after today on today, with its peak so
 
 test('limits() counts a block before the previous reset as one lockout that ran longer', async () => {
 	// Claude moved the reset while blocked: 20:46 said 00:20, 22:23 said 01:40.
-	const { limits } = await limitsOf(
-		{
-			mac: [
-				win({ hitAt: '2026-11-13T20:46:00.000Z', resetsAt: '2026-11-14T00:20:00.000Z' }),
-				win({ hitAt: '2026-11-13T22:23:00.000Z', resetsAt: '2026-11-14T01:40:00.000Z' }),
-				win({ hitAt: '2026-11-14T02:05:00.000Z', resetsAt: '2026-11-14T06:40:00.000Z' })
-			]
-		},
-		Date.parse('2026-11-14T22:30:00Z')
-	);
+	const { limits } = await limitsOf({
+		mac: [
+			win({ hitAt: '2026-11-13T20:46:00.000Z', resetsAt: '2026-11-14T00:20:00.000Z' }),
+			win({ hitAt: '2026-11-13T22:23:00.000Z', resetsAt: '2026-11-14T01:40:00.000Z' }),
+			win({ hitAt: '2026-11-14T02:05:00.000Z', resetsAt: '2026-11-14T06:40:00.000Z' })
+		]
+	});
 	const [w] = limits.providers[0].windows;
 	assert.equal(w.observed, 2);
 	assert.equal(w.hit, 2);
@@ -214,9 +210,7 @@ test('GET /api/usage/limits answers JSON', async () => {
 			withLimits('mac', [win({ resetsAt: new Date().toISOString(), hitAt: undefined })])
 		);
 		const server = createHttpServer(bs);
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
-			const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		await withHttpServer(server, async (base) => {
 			const res = await fetch(`${base}/api/usage/limits`);
 			assert.equal(res.status, 200);
 			assert.match(res.headers.get('cache-control') ?? '', /max-age=300/);
@@ -226,10 +220,7 @@ test('GET /api/usage/limits answers JSON', async () => {
 			const page = await (await fetch(base)).text();
 			assert.match(page, /Usage limits/);
 			assert.match(page, /Claude Code · 5-hour/);
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+		});
 	});
 });
 
@@ -372,19 +363,16 @@ test("limits() counts a second account blocked during the first one's lockout as
 
 test('limits() lets a refusal without an account extend the one lockout running then', async () => {
 	// The poll saw A blocked until 00:20; a later refusal says the reset moved to 01:40.
-	const { limits } = await limitsOf(
-		{
-			mac: [
-				win({
-					account: A,
-					hitAt: '2026-11-13T20:46:00.000Z',
-					resetsAt: '2026-11-14T00:20:00.000Z'
-				}),
-				win({ hitAt: '2026-11-13T22:23:00.000Z', resetsAt: '2026-11-14T01:40:00.000Z' })
-			]
-		},
-		Date.parse('2026-11-14T22:30:00Z')
-	);
+	const { limits } = await limitsOf({
+		mac: [
+			win({
+				account: A,
+				hitAt: '2026-11-13T20:46:00.000Z',
+				resetsAt: '2026-11-14T00:20:00.000Z'
+			}),
+			win({ hitAt: '2026-11-13T22:23:00.000Z', resetsAt: '2026-11-14T01:40:00.000Z' })
+		]
+	});
 	const [w] = limits.providers[0].windows;
 	assert.equal(w.hit, 1);
 	assert.equal(w.lockedHours, 4.9);

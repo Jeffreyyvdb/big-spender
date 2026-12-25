@@ -6,26 +6,21 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { createBigSpender } from '../src/server/index.ts';
 import { createHttpServer, loadServeConfig } from '../src/serve.ts';
-import { row, snapshot, withTempDir } from './helpers.ts';
+import { row, snapshot, withHttpServer, withTempDir } from './helpers.ts';
 
 const TOKEN = 'secret-token';
 
-async function withServer(
-	dir: string,
-	run: (base: string) => Promise<void>,
-	devices = {
-		devices: { mac: { name: 'Mac <b>book</b>', color: '#7fa034' } },
-		unknownDevices: 'by-id' as const
-	}
-) {
-	const server = createHttpServer(createBigSpender({ dataDir: dir, ingestToken: TOKEN, devices }));
-	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-	try {
-		await run(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
-	} finally {
-		server.closeAllConnections();
-		await new Promise((resolve) => server.close(resolve));
-	}
+async function withServer(dir: string, run: (base: string) => Promise<void>) {
+	const bs = createBigSpender({
+		dataDir: dir,
+		ingestToken: TOKEN,
+		adminToken: 'admin-secret',
+		devices: {
+			devices: { mac: { name: 'Mac <b>book</b>', color: '#7fa034' } },
+			unknownDevices: 'by-id'
+		}
+	});
+	await withHttpServer(createHttpServer(bs), run);
 }
 
 const ingest = (base: string, snap: unknown, token = TOKEN) =>
@@ -159,16 +154,7 @@ test('bad serve config is rejected', async () => {
 
 test('GET /api/usage/limits/hits answers admin requests with device-level hits', async () => {
 	await withTempDir(async (dir) => {
-		const bs = createBigSpender({
-			dataDir: dir,
-			ingestToken: TOKEN,
-			adminToken: 'admin-secret',
-			devices: { devices: {}, unknownDevices: 'by-id' }
-		});
-		const server = createHttpServer(bs);
-		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-		try {
-			const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		await withServer(dir, async (base) => {
 			await ingest(base, {
 				...snapshot('mac'),
 				limits: [
@@ -192,10 +178,7 @@ test('GET /api/usage/limits/hits answers admin requests with device-level hits',
 			const publicBody = await (await fetch(`${base}/api/usage/limits`)).text();
 			assert.equal(publicBody.includes('"mac"'), false);
 			assert.equal((await fetch(`${base}/api/usage/limits/hits`, { method: 'POST' })).status, 405);
-		} finally {
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+		});
 	});
 });
 

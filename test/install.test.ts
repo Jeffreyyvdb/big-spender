@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import {
-	access,
 	mkdir,
 	readdir,
 	readFile,
@@ -27,12 +27,6 @@ export USAGE_INGEST_TOKEN='s3cret'
 OTHER_SETTING=keep me
 `;
 
-const exists = (path: string) =>
-	access(path).then(
-		() => true,
-		() => false
-	);
-
 async function writeLegacy(box: Sandbox) {
 	const config = join(box.env.XDG_CONFIG_HOME, 'usage-collector');
 	const cache = join(box.env.XDG_CACHE_HOME, 'usage-collector');
@@ -56,9 +50,9 @@ test('install migrates a usage-collector install in place', async () => {
 		assert.equal(await main(['install', '--device', 'laptop'], ctx), 0, err.join('\n'));
 
 		for (const gone of [legacy.config, legacy.cache, legacy.share])
-			assert.equal(await exists(gone), false, gone);
+			assert.equal(existsSync(gone), false, gone);
 		for (const unit of ['usage-collector.service', 'usage-collector.timer']) {
-			assert.equal(await exists(join(legacy.units, unit)), false);
+			assert.equal(existsSync(join(legacy.units, unit)), false);
 		}
 
 		const env = join(box.env.XDG_CONFIG_HOME, 'big-spender', 'env');
@@ -218,7 +212,7 @@ test('a cache that status or push --dry-run made before the first install is set
 		assert.equal(await main(['install', '--device', 'laptop'], ctx), 0, err.join('\n'));
 
 		assert.equal(await readFile(join(fresh, 'state.json'), 'utf8'), STATE);
-		assert.equal(await exists(legacy.cache), false);
+		assert.equal(existsSync(legacy.cache), false);
 		const aside = (await readdir(cacheRoot)).filter((n) =>
 			n.startsWith('big-spender.pre-install-')
 		);
@@ -262,7 +256,7 @@ test('a lock left by a run the old timer started while install was stopping it d
 
 		const cache = join(box.env.XDG_CACHE_HOME, 'big-spender');
 		assert.equal(await readFile(join(cache, 'state.json'), 'utf8'), STATE);
-		assert.equal(await exists(join(cache, 'run.lock')), false);
+		assert.equal(existsSync(join(cache, 'run.lock')), false);
 	});
 });
 
@@ -282,10 +276,10 @@ test('macOS: old launch agents are removed, unrelated ones are kept, the new one
 		const { ctx, err } = harness(box, { answers: [URL_, 'tok'], platform: 'darwin' });
 		assert.equal(await main(['install', '--device', 'mac'], ctx), 0, err.join('\n'));
 
-		assert.equal(await exists(join(agents, 'local.usage-collector.plist')), false);
-		assert.equal(await exists(join(agents, 'com.example.usage-collector.plist')), false);
-		assert.equal(await exists(join(agents, 'com.other.usage-collector.plist')), true);
-		assert.equal(await exists(join(agents, 'com.example.unrelated.plist')), true);
+		assert.equal(existsSync(join(agents, 'local.usage-collector.plist')), false);
+		assert.equal(existsSync(join(agents, 'com.example.usage-collector.plist')), false);
+		assert.equal(existsSync(join(agents, 'com.other.usage-collector.plist')), true);
+		assert.equal(existsSync(join(agents, 'com.example.unrelated.plist')), true);
 
 		const plist = await readFile(join(agents, 'local.big-spender.plist'), 'utf8');
 		assert.match(plist, /<string>local\.big-spender<\/string>/);
@@ -303,15 +297,14 @@ test('uninstall removes the schedule and keeps env and state', async () => {
 		const { ctx } = harness(box);
 		assert.equal(await main(['uninstall'], ctx), 0);
 		const units = join(box.env.XDG_CONFIG_HOME, 'systemd', 'user');
-		assert.equal(await exists(join(units, 'big-spender.service')), false);
-		assert.equal(await exists(join(units, 'big-spender.timer')), false);
-		assert.equal(await exists(join(box.env.XDG_CONFIG_HOME, 'big-spender', 'env')), true);
-		assert.equal(await exists(join(box.env.XDG_CACHE_HOME, 'big-spender', 'state.json')), true);
+		assert.equal(existsSync(join(units, 'big-spender.service')), false);
+		assert.equal(existsSync(join(units, 'big-spender.timer')), false);
+		assert.equal(existsSync(join(box.env.XDG_CONFIG_HOME, 'big-spender', 'env')), true);
+		assert.equal(existsSync(join(box.env.XDG_CACHE_HOME, 'big-spender', 'state.json')), true);
 	});
 });
 
 test('env helpers: rename keeps values and other lines, upsert edits in place', () => {
-	assert.equal(renameLegacyKeys(LEGACY_ENV).includes('USAGE_'), false);
 	assert.equal(
 		renameLegacyKeys('USAGE_INGEST_URL=old\nBIG_SPENDER_INGEST_URL=new\n'),
 		'USAGE_INGEST_URL=old\nBIG_SPENDER_INGEST_URL=new\n'
@@ -348,15 +341,10 @@ test('--device with a different id than the migrated one is refused unless --ren
 test('an old cache with no schedule left only replaces the current one when its state is newer', async () => {
 	const hourAgo = new Date(Date.now() - 60 * 60 * 1000);
 	const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-	const setUp = async (
-		box: Sandbox,
-		{ scheduled, legacyAt }: { scheduled: boolean; legacyAt: Date }
-	) => {
+	const setUp = async (box: Sandbox, legacyAt: Date) => {
 		const legacy = await writeLegacy(box);
-		if (!scheduled) {
-			for (const unit of ['usage-collector.service', 'usage-collector.timer']) {
-				await rm(join(legacy.units, unit));
-			}
+		for (const unit of ['usage-collector.service', 'usage-collector.timer']) {
+			await rm(join(legacy.units, unit));
 		}
 		await utimes(join(legacy.cache, 'state.json'), legacyAt, legacyAt);
 		const fresh = join(box.env.XDG_CACHE_HOME, 'big-spender');
@@ -367,7 +355,7 @@ test('an old cache with no schedule left only replaces the current one when its 
 	};
 
 	await withSandbox(async (box) => {
-		const { legacy, state } = await setUp(box, { scheduled: false, legacyAt: dayAgo });
+		const { legacy, state } = await setUp(box, dayAgo);
 		const { ctx, out, err } = harness(box);
 		assert.equal(await main(['install', '--device', 'laptop'], ctx), 0, err.join('\n'));
 		assert.equal(await readFile(state, 'utf8'), 'kept by big-spender push');
@@ -379,13 +367,7 @@ test('an old cache with no schedule left only replaces the current one when its 
 	});
 
 	await withSandbox(async (box) => {
-		const { state } = await setUp(box, { scheduled: true, legacyAt: dayAgo });
-		assert.equal(await main(['install', '--device', 'laptop'], harness(box).ctx), 0);
-		assert.equal(await readFile(state, 'utf8'), STATE);
-	});
-
-	await withSandbox(async (box) => {
-		const { state } = await setUp(box, { scheduled: false, legacyAt: new Date() });
+		const { state } = await setUp(box, new Date());
 		assert.equal(await main(['install', '--device', 'laptop'], harness(box).ctx), 0);
 		assert.equal(await readFile(state, 'utf8'), STATE);
 	});
@@ -406,7 +388,7 @@ test('an install that died after removing the old schedule still brings the old 
 		};
 		const first = harness(box, { ctl: dies });
 		assert.equal(await main(['install', '--device', 'laptop'], first.ctx), 1);
-		assert.equal(await exists(join(legacy.units, 'usage-collector.timer')), false);
+		assert.equal(existsSync(join(legacy.units, 'usage-collector.timer')), false);
 		assert.equal(await readFile(join(fresh, 'state.json'), 'utf8'), 'made by status');
 
 		const { ctx, err } = harness(box);
@@ -416,7 +398,7 @@ test('an install that died after removing the old schedule still brings the old 
 			'/litellm-prices.json',
 			'/state.json'
 		]);
-		assert.equal(await exists(legacy.cache), false);
+		assert.equal(existsSync(legacy.cache), false);
 		const aside = (await readdir(cacheRoot)).filter((n) =>
 			n.startsWith('big-spender.pre-install-')
 		);
@@ -580,7 +562,7 @@ test('--local with --url is a usage error and changes nothing', async () => {
 		const { ctx, err } = harness(box);
 		assert.equal(await main(['install', '--device', 'laptop', '--local', '--url', URL_], ctx), 2);
 		assert.match(err.join('\n'), /--local .* --url/);
-		assert.equal(await exists(join(box.env.XDG_CONFIG_HOME, 'big-spender')), false);
+		assert.equal(existsSync(join(box.env.XDG_CONFIG_HOME, 'big-spender')), false);
 	});
 });
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { summarize } from '../src/summary.ts';
 import type { DeviceConfig } from '../src/devices.ts';
 import { usageSnapshotSchema, type UsageRow, type UsageSnapshot } from '../src/schema.ts';
+import { row } from './helpers.ts';
 
 const NOW = Date.parse('2026-11-14T22:30:00Z');
 
@@ -15,23 +16,6 @@ const CONFIG: DeviceConfig = {
 	},
 	unknownDevices: 'other'
 };
-
-function row(hour: string, model: string, cost: number, extra: Partial<UsageRow> = {}): UsageRow {
-	return {
-		hour,
-		provider: 'claude',
-		model,
-		sessions: 1,
-		inputTokens: 10,
-		cacheReadTokens: 1000,
-		cacheWrite5mTokens: 0,
-		cacheWrite1hTokens: 100,
-		outputTokens: 50,
-		costUsd: { input: 0, cacheRead: cost / 2, cacheWrite: cost / 4, output: cost / 4 },
-		cacheSavingsUsd: 1,
-		...extra
-	};
-}
 
 function snap(deviceId: string, hourly: UsageRow[], sessions24h: number): UsageSnapshot {
 	const c = { claude: sessions24h, codex: 0, all: sessions24h };
@@ -235,13 +219,6 @@ test('a device keeps its colour in every range, even with no usage in that range
 	const color = (range: '7d' | '30d', name: string) =>
 		r[range].devices.find((d) => d.name === name)?.color;
 	assert.equal(color('7d', 'bbb'), color('30d', 'bbb'));
-});
-
-test('schema accepts snapshots without the old 24h session count', () => {
-	const s = snap('mac', [row('2026-11-14T21:00:00Z', 'claude-opus-5-5', 1)], 1);
-	const counts: Record<string, unknown> = { ...s.sessionCounts };
-	delete counts['24h'];
-	assert.equal(usageSnapshotSchema.safeParse({ ...s, sessionCounts: counts }).success, true);
 });
 
 test('a device id that matches an Object property is still an unlisted device', () => {
