@@ -1756,14 +1756,29 @@ const PI_PRICE_PREFIXES = [
 	'minimax'
 ];
 
-// Local models can have a file path as their id; only the file name leaves the machine.
-const localModelName = (model) => {
-	const isPath =
-		/^([/~.]|[A-Za-z]:)|\\|:\/|\/\//.test(model) ||
-		/\.(gguf|ggml|bin|safetensors|pth?|onnx)$/i.test(model);
-	const name = isPath ? (model.split(/[/\\]/).filter(Boolean).at(-1) ?? 'unknown') : model;
-	return name.replace(/[^A-Za-z0-9._:/@-]/g, '-').slice(0, 100);
-};
+const MODEL_FILE = /\.(?:gguf|ggml|bin|safetensors|onnx|pt|pth|ckpt|llamafile)$/i;
+
+/**
+ * A local model can be named by its path or a URL, which can carry a login, a query or a folder
+ * name. Only a file name leaves the machine; an address without one becomes `local`.
+ */
+function localModelName(id) {
+	const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(id)?.[0] ?? '';
+	const rest = id.slice(scheme.length);
+	// `scheme:/...`, `//host/...`, or anything with a query, fragment or login after a scheme.
+	const address = /^[/\\]{2}/.test(rest) || (scheme !== '' && /^[/\\]|[?#@]/.test(rest));
+	const path =
+		address || /^[/~.\\]|\\|:\/|\/\//.test(rest) || (rest.includes('/') && MODEL_FILE.test(rest));
+	const clean = (name) => name.replace(/[^A-Za-z0-9._:/@-]/g, '-').slice(0, 100);
+	if (!path) return clean(id.replace(/[?#].*$/s, ''));
+	const local = address ? rest.replace(/[?#].*$/s, '').replace(/^[/\\]{2}[^/\\]*/, '') : rest;
+	const name = local
+		.split(/[/\\]/)
+		.filter(Boolean)
+		.at(-1)
+		?.replace(/[?#].*$/s, '');
+	return clean(!name || name.includes('@') ? 'local' : name);
+}
 
 // A pi fork starts with a copy of its parent's calls up to the fork point. They are matched
 // against every call in the parent up to then, not only its current branch, so the result does
@@ -3199,28 +3214,6 @@ async function readOpenCodeFiles(dir, sinceMs, out) {
 	}
 }
 
-const MODEL_FILE = /\.(?:gguf|ggml|bin|safetensors|onnx|pt|pth|ckpt|llamafile)$/i;
-
-/**
- * A local model can be named by its path or a URL, which can carry a login, a query or a folder
- * name. Only a file name leaves the machine; an address without one becomes `local`.
- */
-function opencodeModelName(id) {
-	const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(id)?.[0] ?? '';
-	const rest = id.slice(scheme.length);
-	// `scheme:/...`, `//host/...`, or anything with a query, fragment or login after a scheme.
-	const address = /^[/\\]{2}/.test(rest) || (scheme !== '' && /^[/\\]|[?#@]/.test(rest));
-	const path = address || /^[/~.\\]|\\/.test(rest) || (rest.includes('/') && MODEL_FILE.test(rest));
-	const clean = (name) => name.replace(/[^A-Za-z0-9._:/@-]/g, '-').slice(0, 100);
-	if (!path) return clean(id.replace(/[?#].*$/s, ''));
-	const local = address ? rest.replace(/[?#].*$/s, '').replace(/^[/\\]{2}[^/\\]*/, '') : rest;
-	const name = local
-		.split(/[/\\]/)
-		.pop()
-		.replace(/[?#].*$/s, '');
-	return clean(!name || name.includes('@') ? 'local' : name);
-}
-
 const opencodeBucketKey = (provider, c) =>
 	bucketKey(Math.floor(c[0] / HOUR_MS) * HOUR_MS, provider, c[6], c[1]);
 
@@ -3235,7 +3228,7 @@ function countOpenCode(ctx, provider, m, left) {
 	const ts = Number(m.ts);
 	if (!Number.isFinite(ts) || ts < ctx.cutoffMs) return;
 
-	const model = opencodeModelName(m.model);
+	const model = localModelName(m.model);
 	if (!opencodeUpstreams.has(model)) opencodeUpstreams.set(model, m.upstream);
 	const t = opencodeTokens(m.tokens, m.separateReasoning);
 	const session = shortHash(`opencode:${m.session ?? 'unknown'}`);

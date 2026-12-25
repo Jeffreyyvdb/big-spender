@@ -249,6 +249,37 @@ test('a pi snapshot carries no paths, prompts, project names or session ids', as
 	});
 });
 
+test('a pi model id that is a URL or a relative model file leaves only its file name', async () => {
+	await piSandbox(async ({ sessions, collect }) => {
+		const ids: [id: string, name: string][] = [
+			['https://private-login:private-key@models.example', 'local'],
+			['https://models.example/v1/url-model?key=private-key', 'url-model'],
+			['private-client/secret/weights.ckpt', 'weights.ckpt'],
+			['private-client/secret/weights.llamafile', 'weights.llamafile'],
+			['/home/private-client/models/folder-model/', 'folder-model'],
+			['private-client//double-slash', 'double-slash'],
+			['openai/plain-model:free', 'openai/plain-model:free'],
+			['plain-model@20260101', 'plain-model@20260101']
+		];
+		const file = join(sessions, '--urls--', '2026-01-01T00-00-00-000Z_urls.jsonl');
+		await mkdir(dirname(file), { recursive: true });
+		await writeFile(
+			file,
+			jsonl(
+				ids.map(([model], i) => ({
+					type: 'message',
+					timestamp: new Date(Date.now() - 60_000).toISOString(),
+					message: { role: 'assistant', model, usage: { input: 5 + i, output: 5 } }
+				}))
+			)
+		);
+		const { snapshot, stdout } = await collect();
+		const models = snapshot.hourly.map((r) => r.model);
+		for (const [id, name] of ids) assert.ok(models.includes(name), `${id} is not sent as ${name}`);
+		assert.ok(!stdout.includes('private-'), 'a login, key or folder name leaks');
+	});
+});
+
 test('a provider-namespaced pi model id keeps its name and its provider price', async () => {
 	await piSandbox(async ({ sessions, collect }) => {
 		const path = join(sessions, '--home-dev-fw--', '2026-01-01T00-00-00-000Z_fw.jsonl');
