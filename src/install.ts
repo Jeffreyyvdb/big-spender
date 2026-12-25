@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import {
 	access,
 	chmod,
@@ -72,7 +73,9 @@ function nodeForSchedule(ctx: Context): string {
 					timeout: 10_000
 				})
 			);
-			return major >= 20 ? candidate : process.execPath;
+			if (major < 20) return process.execPath;
+			// fnm puts a link made for this one shell on PATH, in a directory a reboot can clear.
+			return dir.includes('fnm_multishells') ? join(realpathSync(dir), 'node') : candidate;
 		} catch {
 			continue;
 		}

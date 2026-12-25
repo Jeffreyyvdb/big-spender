@@ -1,6 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import {
+	access,
+	mkdir,
+	readdir,
+	readFile,
+	realpath,
+	rm,
+	stat,
+	symlink,
+	utimes,
+	writeFile
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { main } from '../src/cli.ts';
 import { parseEnv, removeEnv, renameLegacyKeys, upsertEnv } from '../src/envfile.ts';
@@ -570,6 +581,30 @@ test('--local with --url is a usage error and changes nothing', async () => {
 		assert.equal(await main(['install', '--device', 'laptop', '--local', '--url', URL_], ctx), 2);
 		assert.match(err.join('\n'), /--local .* --url/);
 		assert.equal(await exists(join(box.env.XDG_CONFIG_HOME, 'big-spender')), false);
+	});
+});
+
+test('the schedule skips fnm per-shell links and uses the node they point to', async () => {
+	await withSandbox(async (box) => {
+		const fnm = join(box.home, '.local', 'share', 'fnm');
+		const installation = join(fnm, 'node-versions', 'v22.0.0', 'installation');
+		const alias = join(fnm, 'aliases', 'default');
+		const shell = join(box.home, 'run', 'fnm_multishells', '123_1700000000000_0000000001');
+		for (const dir of [join(installation, 'bin'), join(alias, '..'), join(shell, '..')])
+			await mkdir(dir, { recursive: true });
+		await writeFile(join(installation, 'bin', 'node'), '#!/bin/sh\necho 22\n', { mode: 0o755 });
+		await symlink(installation, alias);
+		await symlink(alias, shell);
+
+		const { ctx, err } = harness(box, { env: { PATH: join(shell, 'bin') } });
+		assert.equal(await main(['install', '--device', 'laptop', '--local'], ctx), 0, err.join('\n'));
+
+		const service = await readFile(
+			join(box.env.XDG_CONFIG_HOME, 'systemd', 'user', 'big-spender.service'),
+			'utf8'
+		);
+		const node = join(await realpath(installation), 'bin', 'node');
+		assert.equal(/^ExecStart=(\S+)/m.exec(service)?.[1], node);
 	});
 });
 
