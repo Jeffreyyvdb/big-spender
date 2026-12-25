@@ -379,6 +379,69 @@ test('the summary is cached for five minutes and dropped by an ingest', async ()
 	});
 });
 
+test('callers that wait together compute once, each within the TTL of its own now', async () => {
+	await withTempDir(async (dir) => {
+		await setup(dir).ingest(postJson(snapshot('mac')));
+		const bs = setup(dir);
+		for (const read of [bs.summary, bs.limits]) {
+			// Round 0 also waits for the files to load, round 1 finds an expired cache.
+			for (const start of [NOW, NOW + 10 * 60_000]) {
+				const together = await Promise.all(Array.from({ length: 50 }, () => read(start)));
+				assert.equal(new Set<unknown>(together).size, 1);
+				assert.equal(together[0].generatedAt, new Date(start).toISOString());
+			}
+
+			const start = NOW + 20 * 60_000;
+			const [first, inside, outside] = await Promise.all(
+				[0, 5 * 60_000 - 1, 5 * 60_000].map((ms) => read(start + ms))
+			);
+			assert.equal(inside, first);
+			assert.equal(outside.generatedAt, new Date(start + 5 * 60_000).toISOString());
+		}
+	});
+});
+
+test('an ingest among waiting callers leaves no old summary in the cache', async () => {
+	await withTempDir(async (dir) => {
+		await setup(dir).ingest(postJson(snapshot('mac')));
+		const bs = setup(dir);
+		for (let cost = 5; cost < 15; cost++) {
+			let stored = false;
+			const ingest = bs
+				.ingest(postJson(snapshot('laptop', '2026-11-14T22:10:00Z', cost)))
+				.then(() => (stored = true));
+			const readers = Array.from({ length: 10 }, async () => {
+				while (!stored) {
+					await Promise.all([bs.summary(NOW), bs.limits(NOW)]);
+					await new Promise(setImmediate);
+				}
+			});
+			await Promise.all([ingest, ...readers]);
+			assert.equal((await bs.summary(NOW)).ranges['7d'].totalCost, 4 + cost);
+		}
+	});
+});
+
+test('a failed list reaches every waiting caller and is not cached', async (t) => {
+	await withTempDir(async (dir) => {
+		const bs = setup(dir);
+		await bs.ingest(postJson(snapshot('mac')));
+		for (const read of [bs.summary, bs.limits]) {
+			// The store lists its map's values, so this is the store failing once per caller.
+			const values = t.mock.method(Map.prototype, 'values', () => {
+				throw new Error('list failed');
+			});
+			const failed = await Promise.allSettled([read(NOW), read(NOW)]);
+			values.mock.restore();
+			assert.deepEqual(
+				failed.map((r) => r.status === 'rejected' && r.reason.message),
+				['list failed', 'list failed']
+			);
+			assert.equal((await read(NOW)).generatedAt, new Date(NOW).toISOString());
+		}
+	});
+});
+
 test('saves that overlap still merge one after another', async () => {
 	await withTempDir(async (dir) => {
 		const store = fileStore(dir);

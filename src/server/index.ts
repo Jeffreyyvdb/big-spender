@@ -89,14 +89,19 @@ export function createBigSpender({
 			}
 		}),
 		async summary(now = Date.now()) {
+			// Check the cache after the await, with nothing async from there on: of the callers waiting for
+			// the list, the first computes and the others find its value.
+			const snapshots = await store.list();
 			if (cache && now - cache.computedAt < SUMMARY_TTL_MS) return cache.value;
-			const value = summarize(await store.list(), now, devices);
+			const value = summarize(snapshots, now, devices);
 			cache = { value, computedAt: now };
 			return value;
 		},
 		async limits(now = Date.now()) {
+			// After the await, as in `summary`.
+			const snapshots = await store.list();
 			if (limitsCache && now - limitsCache.computedAt < SUMMARY_TTL_MS) return limitsCache.value;
-			const value = summarizeLimits(await store.list(), now);
+			const value = summarizeLimits(snapshots, now);
 			limitsCache = { value, computedAt: now };
 			return value;
 		},
