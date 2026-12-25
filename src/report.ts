@@ -7,7 +7,7 @@ import { UsageError, type Context } from './context.ts';
 import { parseEnv, setting } from './envfile.ts';
 import { summarizeLimits } from './limits.ts';
 import { renderPage } from './page.ts';
-import { RANGES, parseSnapshot, type UsageRange } from './schema.ts';
+import { RANGES, parseSnapshot, type ParsedSnapshot, type UsageRange } from './schema.ts';
 import { fileStore, type SnapshotStore } from './store.ts';
 import { summarize } from './summary.ts';
 
@@ -47,12 +47,12 @@ function noUsageHint(vars: Record<string, string>): string {
 	return `This machine sends its usage to ${server} and keeps no local history. See its usage there, or run big-spender status for the last 24 hours`;
 }
 
-async function readSnapshot(file: string, deviceId: string) {
+async function readSnapshot(file: string, deviceId: string): Promise<ParsedSnapshot> {
 	const raw = await gunzipAsync(await readFile(file));
 	const parsed = parseSnapshot(JSON.parse(raw.toString('utf8')));
 	if (parsed.ok && parsed.snapshot.deviceId !== deviceId) {
 		return {
-			ok: false as const,
+			ok: false,
 			issues: [`deviceId: "${parsed.snapshot.deviceId}" is not "${deviceId}"`]
 		};
 	}
@@ -70,23 +70,22 @@ async function drain(dir: string, store: SnapshotStore, ctx: Context): Promise<n
 		const newest = files.at(-1);
 		for (const name of files) {
 			const file = join(folder, name);
-			let problem: string | undefined;
+			let parsed: ParsedSnapshot;
 			try {
-				const parsed = await readSnapshot(file, deviceId);
-				if (parsed.ok) {
-					await store.save(parsed.snapshot);
-					merged++;
-				} else problem = parsed.issues.join('; ');
+				parsed = await readSnapshot(file, deviceId);
 			} catch (err) {
 				if ((err as { code?: string }).code === 'ENOENT') continue;
-				problem = err instanceof Error ? err.message : String(err);
+				parsed = { ok: false, issues: [err instanceof Error ? err.message : String(err)] };
 			}
-			if (problem !== undefined) {
-				ctx.err(`skipped ${file}: ${problem}`);
+			if (!parsed.ok) {
+				ctx.err(`skipped ${file}: ${parsed.issues.join('; ')}`);
 				await rename(file, `${file}.invalid`);
-			} else if (name !== newest) {
-				await rm(file, { force: true });
+				continue;
 			}
+			// A failed save says nothing about the file, so it ends the report and the file stays.
+			await store.save(parsed.snapshot);
+			merged++;
+			if (name !== newest) await rm(file, { force: true });
 		}
 	}
 	return merged;
