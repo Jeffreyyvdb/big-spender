@@ -381,8 +381,16 @@ test('OPENCODE_DATA_DIR replaces the default OpenCode dir', async () => {
 		db2.exec(SCHEMA);
 		v1(db2, 'msg_a', 'ses_1', ts, 'glm-5', 'zai', tokens(9, 9));
 		db2.close();
-		const { snapshot } = await collect({ ...env, OPENCODE_DATA_DIR: ` ${other} ,${other}/.` });
-		assert.deepEqual(byModel(snapshot), { 'glm-5': [9, 0, 0, 9, 0] });
+		await mkdir(join(home, 'tilde'), { recursive: true });
+		const db3 = new DatabaseSync(join(home, 'tilde', 'opencode.db'));
+		db3.exec(SCHEMA);
+		v1(db3, 'msg_b', 'ses_2', ts, 'glm-5', 'zai', tokens(20, 20));
+		db3.close();
+		const { snapshot } = await collect({
+			...env,
+			OPENCODE_DATA_DIR: ` ${other} ,${other}/., ~/tilde`
+		});
+		assert.deepEqual(byModel(snapshot), { 'glm-5': [29, 0, 0, 29, 0] });
 		const fresh = join(home, 'fresh');
 		await mkdir(join(fresh, 'big-spender'), { recursive: true });
 		await writeFile(

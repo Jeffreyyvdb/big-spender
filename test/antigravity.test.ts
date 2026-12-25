@@ -483,14 +483,15 @@ test('ANTIGRAVITY_DATA_DIR is read after the default roots', { skip }, async () 
 		one(join(dataRoot, 'conversations', 'in-root.db'), 10);
 		const conversationDir = join(box.home, 'direct');
 		one(join(conversationDir, 'direct.db'), 100);
+		one(join(box.home, 'tilde', 'conversations', 'in-tilde.db'), 1000);
 		mkdirSync(join(box.home, 'missing'), { recursive: true });
 
 		const { snapshot } = await collect(box, [], {
-			ANTIGRAVITY_DATA_DIR: `${dataRoot}, ${conversationDir},${join(box.home, 'missing')}`
+			ANTIGRAVITY_DATA_DIR: `${dataRoot}, ${conversationDir},~/tilde,${join(box.home, 'missing')}`
 		});
 		assert.deepEqual(
 			snapshot.hourly.map((r) => r.inputTokens),
-			[111]
+			[1111]
 		);
 	});
 });
@@ -530,6 +531,13 @@ test('every T3 Code Antigravity profile is read, also under T3CODE_HOME', { skip
 		assert.deepEqual(
 			withHome.snapshot.hourly.map((r) => r.inputTokens),
 			[1111]
+		);
+
+		one(profile(join(box.home, 'tilde-t3'), 'userdata', 'd'.repeat(64)), 10_000);
+		const withTilde = await collect(box, [], { T3CODE_HOME: '~/tilde-t3' });
+		assert.deepEqual(
+			withTilde.snapshot.hourly.map((r) => r.inputTokens),
+			[11_111]
 		);
 	});
 });

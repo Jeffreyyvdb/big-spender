@@ -328,6 +328,34 @@ test('a provider-namespaced pi model id keeps its name and its provider price', 
 	});
 });
 
+test('PI_AGENT_DIR lists sessions dirs, and a leading ~ in one is HOME', async () => {
+	await piSandbox(async ({ env, home, collect }) => {
+		for (const [name, input] of [
+			['plain', 1000],
+			['tilde', 200]
+		] as const) {
+			await mkdir(join(home, name, '--p--'), { recursive: true });
+			await writeFile(
+				join(home, name, '--p--', `2026-01-01T00-00-00-000Z_${name}.jsonl`),
+				jsonl([
+					{
+						type: 'message',
+						timestamp: new Date(Date.now() - 60_000).toISOString(),
+						message: { role: 'assistant', model: 'pi-dir-test', usage: { input, output: 0 } }
+					}
+				])
+			);
+		}
+		env.PI_AGENT_DIR = `${join(home, 'plain')}, ~/tilde`;
+		const { snapshot } = await collect();
+		const rows = snapshot.hourly.filter((r) => r.model === 'pi-dir-test');
+		assert.equal(
+			rows.reduce((sum, r) => sum + r.inputTokens, 0),
+			1200
+		);
+	});
+});
+
 test('a fork read across two runs skips its copies even if the parent is gone by the second', async () => {
 	await piSandbox(async ({ sessions, collect }) => {
 		const dir = join(sessions, '--home-dev-split--');
