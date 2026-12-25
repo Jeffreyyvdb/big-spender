@@ -1,3 +1,4 @@
+import { count, dayLabel, usd } from './format.ts';
 import { AGENTS, insights, limitWindowLabel, type InsightPart, type Sentence } from './insights.ts';
 import { RANGES, type UsageRange } from './schema.ts';
 import type { LimitsSummary } from './limits.ts';
@@ -7,15 +8,8 @@ const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt
 
 const safeColor = (c: string) => (/^#[0-9a-f]{3,8}$/i.test(c) ? c : '#888888');
 
-const usd = (n: number) =>
-	`$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-
 const tokens = (n: number) =>
-	n >= 1e9
-		? `${(n / 1e9).toFixed(2)}B`
-		: n >= 1e6
-			? `${(n / 1e6).toFixed(1)}M`
-			: n.toLocaleString('en-US');
+	n >= 1e9 ? `${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : count(n);
 
 const percent = (share: number) => `${(share * 100).toFixed(1)}%`;
 
@@ -92,9 +86,6 @@ function splitBar(s: Sentence | null, parts: InsightPart[]): string {
 	return `<section>${sentence(s)}<div class="split" aria-hidden="true">${bar.join('')}</div><ul class="legend">${legend.join('')}</ul></section>`;
 }
 
-const dayLabel = (iso: string) =>
-	new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
-
 /** The 30-day insights: a sentence each, with one small picture. Empty without usage. */
 function answers(r: RangeSummary, limits?: LimitsSummary): string {
 	const { points, peak, agents, machines, limits: limited, sentences } = insights(r, limits);
@@ -120,7 +111,7 @@ ${sentences.limits && days ? `<section>${sentence(sentences.limits)}<div class="
 function totalsCard(r: RangeSummary): string {
 	return `<section class="card"><h3>${LABELS[r.range]}</h3>
 <p class="cost">${usd(r.totalCost)}</p>
-<p>${r.sessions === null ? '' : `${r.sessions.toLocaleString('en-US')} sessions · `}${tokens(r.tokens.processed)} tokens</p>
+<p>${r.sessions === null ? '' : `${count(r.sessions)} sessions · `}${tokens(r.tokens.processed)} tokens</p>
 <p>${usd(r.cacheSavings)} saved by caching</p></section>`;
 }
 

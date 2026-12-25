@@ -5,7 +5,12 @@ import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import type { DeviceConfig } from './devices.ts';
 import { renderPage } from './page.ts';
-import { createBigSpender, type BigSpender } from './server/index.ts';
+import {
+	createBigSpender,
+	type BigSpender,
+	type LimitsSummary,
+	type UsageSummary
+} from './server/index.ts';
 
 export type ServeConfig = {
 	port: number;
@@ -84,23 +89,42 @@ const SECURITY_HEADERS = {
 	'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'"
 };
 
+/**
+ * Keeps the last body and reuses it while the inputs are the very same objects. `summary()` and
+ * `limits()` return one object until an ingest or their expiry, so a new object means a new body.
+ */
+function lastBody<T extends object[]>(render: (...inputs: T) => string): (...inputs: T) => string {
+	let last: { inputs: T; body: string } | undefined;
+	return (...inputs) => {
+		if (!last?.inputs.every((input, i) => input === inputs[i])) {
+			last = { inputs, body: render(...inputs) };
+		}
+		return last.body;
+	};
+}
+
+const pageBody = lastBody((summary: UsageSummary, limits: LimitsSummary) =>
+	renderPage(summary, limits)
+);
+const summaryBody = lastBody((summary: UsageSummary) => JSON.stringify(summary));
+const limitsBody = lastBody((limits: LimitsSummary) => JSON.stringify(limits));
+
+const JSON_HEADERS = {
+	'content-type': 'application/json',
+	'cache-control': 'public, max-age=300, stale-while-revalidate=900'
+};
+
 type Route = { methods: string[]; handle: (bs: BigSpender, request: Request) => Promise<Response> };
 
 const routes: Record<string, Route> = {
 	'/api/usage/ingest': { methods: ['POST'], handle: (bs, request) => bs.ingest(request) },
 	'/api/usage': {
 		methods: ['GET', 'HEAD'],
-		handle: async (bs) =>
-			Response.json(await bs.summary(), {
-				headers: { 'cache-control': 'public, max-age=300, stale-while-revalidate=900' }
-			})
+		handle: async (bs) => new Response(summaryBody(await bs.summary()), { headers: JSON_HEADERS })
 	},
 	'/api/usage/limits': {
 		methods: ['GET', 'HEAD'],
-		handle: async (bs) =>
-			Response.json(await bs.limits(), {
-				headers: { 'cache-control': 'public, max-age=300, stale-while-revalidate=900' }
-			})
+		handle: async (bs) => new Response(limitsBody(await bs.limits()), { headers: JSON_HEADERS })
 	},
 	'/api/usage/limits/hits': {
 		methods: ['GET', 'HEAD'],
@@ -109,7 +133,7 @@ const routes: Record<string, Route> = {
 	'/': {
 		methods: ['GET', 'HEAD'],
 		handle: async (bs) =>
-			new Response(renderPage(await bs.summary(), await bs.limits()), {
+			new Response(pageBody(await bs.summary(), await bs.limits()), {
 				headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' }
 			})
 	},

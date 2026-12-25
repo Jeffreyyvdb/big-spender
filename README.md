@@ -222,6 +222,17 @@ until about June 2025 and reported no tokens for those events, so they are skipp
 send the last 90 days, and the server keeps the older days. The full history is sent again until a
 server has stored it, so a failed first run, a new ingest URL or a new API key gets it on the next run.
 
+When the last 90 days hold more than 1,000 events, an hourly run does not read them all again. It
+asks Cursor for the days from two UTC days before the previous run, and takes the older days from the
+previous read, which it keeps in `~/.cache/big-spender/state.json` as hourly totals with hashed
+session ids. It also asks how many events the older days hold now. All 90 days are still sent each
+time. They are read again in full when that number changed, at least once a day while the collector
+runs hourly, and whenever the kept days can't be trusted: after `--reset`, with a new API key or
+ingest URL, when the clock went back, or when the file was changed. So an event that Cursor adds or
+removes shows up on the next run, whatever its age. Only a change that leaves the number of older
+events the same, such as a corrected price on an event older than two days, can show up to a day
+late. An account with fewer events is read in full on every run, in one request.
+
 Cost is Cursor's own price for each event (`totalCents`), not LiteLLM's. Cursor's model names
 mostly don't match LiteLLM's, and models such as Composer have no API price at all. Cursor reports
 one price per event, so the split over input, cache read, cache write and output uses fixed ratios
