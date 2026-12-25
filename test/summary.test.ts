@@ -256,6 +256,25 @@ test('a device id that matches an Object property is still an unlisted device', 
 	);
 });
 
+test('a line that merges devices reports the earliest coverageStart, in any order', () => {
+	const late = snap('a', [row('2026-11-14T21:00:00Z', 'claude-opus-5-5', 1)], 1);
+	// 2026-08-16T22:00Z: later than `early`, although it sorts before it as text.
+	late.coverageStart = '2026-08-16T20:00:00-02:00';
+	const early = snap('b', [row('2026-11-13T21:00:00Z', 'claude-opus-5-5', 2)], 1);
+	early.coverageStart = '2026-08-16T21:00:00Z';
+	for (const devices of [
+		[late, early],
+		[early, late]
+	]) {
+		const { ranges } = summarize(devices, NOW, CONFIG);
+		for (const range of Object.values(ranges))
+			assert.deepEqual(
+				range.devices.map((d) => [d.name, d.cost, d.coverageStart]),
+				[['Other', 3, '2026-08-16T21:00:00Z']]
+			);
+	}
+});
+
 test('all time starts on the Monday on or before the oldest stored day and is bucketed by ISO week', () => {
 	// coverageStart is Sunday 2026-08-16, but a kept day row goes back to Saturday 2026-08-01.
 	const device = snap(

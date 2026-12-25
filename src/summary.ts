@@ -169,6 +169,9 @@ function summarizeRange(
 			series: new Array<number>(w.points).fill(0)
 		};
 		devices.set(name, device);
+		// Several devices can share one line, which then covers from the earliest start.
+		if (Date.parse(snap.coverageStart) < Date.parse(device.coverageStart))
+			device.coverageStart = snap.coverageStart;
 		const active = new Set<UsageProvider>();
 		const counts = range === 'all' ? undefined : snap.sessionCounts?.[range];
 
