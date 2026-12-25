@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { main } from '../src/cli.ts';
@@ -91,6 +91,28 @@ test('report sets an unreadable or foreign file aside, says why and carries on',
 			(await readdir(dir)).filter((n) => n.endsWith('.json')),
 			['laptop.json']
 		);
+	});
+});
+
+test('report leaves valid inbox files in place when the history cannot be saved', async (t) => {
+	await withSandbox(async (box) => {
+		t.mock.method(console, 'warn', () => {});
+		const dir = join(box.home, 'data');
+		const inbox = join(dir, 'inbox', 'laptop');
+		await writeInbox(dir, 'laptop', '2026-11-13', snapshot('laptop', '2026-11-13T22:00:00Z'));
+		await writeInbox(dir, 'laptop', '2026-11-14', snapshot('laptop', '2026-11-14T22:00:00Z'));
+		// A folder where the history file goes fails every save, also for root.
+		await mkdir(join(dir, 'laptop.json'));
+
+		const failed = harness(box);
+		assert.equal(await main(['report', '--data', dir], failed.ctx), 1);
+		assert.match(failed.err.join('\n'), /big-spender report: EISDIR/);
+		assert.deepEqual((await readdir(inbox)).sort(), ['2026-11-13.json.gz', '2026-11-14.json.gz']);
+
+		await rm(join(dir, 'laptop.json'), { recursive: true });
+		const retried = harness(box);
+		assert.equal(await main(['report', '--data', dir], retried.ctx), 0, retried.err.join('\n'));
+		assert.match(retried.out.join('\n'), /Merged 2 snapshot files/);
 	});
 });
 
