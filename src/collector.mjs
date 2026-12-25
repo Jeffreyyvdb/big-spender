@@ -728,7 +728,7 @@ function readJsonQuiet(path) {
 const T3_HOME_VARIABLES = { claudeAgent: 'CLAUDE_CONFIG_DIR', codex: 'CODEX_HOME' };
 
 function t3InstanceHomes(driver) {
-	const t3Homes = [join(HOME, '.t3'), process.env.T3CODE_HOME?.trim()].filter(Boolean);
+	const t3Homes = [join(HOME, '.t3'), envHome('T3CODE_HOME')].filter(Boolean);
 	return t3Homes.flatMap((t3Home) =>
 		['userdata', 'dev'].flatMap((stateDir) => {
 			const settings = readJsonQuiet(join(t3Home, stateDir, 'settings.json'));
@@ -822,14 +822,8 @@ function antigravityKeyring() {
 const antigravityTokenFiles = () =>
 	[
 		...ANTIGRAVITY_ROOTS.map((root) => join(HOME, root)),
-		...(process.env.ANTIGRAVITY_DATA_DIR ?? '')
-			.split(',')
-			.map((root) => root.trim())
-			.filter(Boolean),
-		...t3AntigravityProfiles(join(HOME, '.t3')),
-		...(process.env.T3CODE_HOME?.trim()
-			? t3AntigravityProfiles(process.env.T3CODE_HOME.trim())
-			: [])
+		...envDirs('ANTIGRAVITY_DATA_DIR'),
+		...[join(HOME, '.t3'), ...fromEnv('T3CODE_HOME')].flatMap(t3AntigravityProfiles)
 	].map((dir) => join(dir, ANTIGRAVITY_TOKEN_FILE));
 
 const OFF_WORDS = ['off', '0', 'false', 'no'];
@@ -1654,6 +1648,14 @@ function codexLineHandler(state, fileState, resolvePrice, cutoffMs, fallbackSess
 
 const expandHome = (p) => (p === '~' || p.startsWith('~/') ? join(HOME, p.slice(1)) : p);
 
+/** The dirs in a comma-separated variable. */
+const envDirs = (name) =>
+	(process.env[name] ?? '')
+		.split(',')
+		.map((p) => p.trim())
+		.filter(Boolean)
+		.map(expandHome);
+
 // pi's own env vars, then ccusage's PI_AGENT_DIR (a comma-separated list of sessions dirs).
 const piEnvPaths = () => [
 	...(process.env.PI_CODING_AGENT_DIR
@@ -1662,10 +1664,7 @@ const piEnvPaths = () => [
 	...(process.env.PI_CODING_AGENT_SESSION_DIR
 		? [expandHome(process.env.PI_CODING_AGENT_SESSION_DIR)]
 		: []),
-	...(process.env.PI_AGENT_DIR ?? '')
-		.split(',')
-		.map((p) => p.trim())
-		.filter(Boolean)
+	...envDirs('PI_AGENT_DIR')
 ];
 const piPaths = () => [join(HOME, '.pi', 'agent', 'sessions'), ...piEnvPaths()];
 
@@ -2335,12 +2334,10 @@ const isDir = (path) => {
 };
 
 const antigravityEnvDirs = () => [
-	...(process.env.ANTIGRAVITY_DATA_DIR ?? '')
-		.split(',')
-		.map((root) => root.trim())
-		.filter(Boolean)
-		.map((root) => (isDir(join(root, 'conversations')) ? join(root, 'conversations') : root)),
-	...(process.env.T3CODE_HOME?.trim() ? t3AntigravityDirs(process.env.T3CODE_HOME.trim()) : [])
+	...envDirs('ANTIGRAVITY_DATA_DIR').map((root) =>
+		isDir(join(root, 'conversations')) ? join(root, 'conversations') : root
+	),
+	...fromEnv('T3CODE_HOME').flatMap(t3AntigravityDirs)
 ];
 
 function byPathComponents(a, b) {
@@ -3581,11 +3578,7 @@ const SOURCES = {
 	},
 	gemini: {
 		paths: [join(HOME, '.gemini', 'tmp')],
-		envPaths: () =>
-			(process.env.GEMINI_DATA_DIR ?? '')
-				.split(',')
-				.map((p) => p.trim())
-				.filter(Boolean),
+		envPaths: () => envDirs('GEMINI_DATA_DIR'),
 		read: readGemini,
 		priceKeys: (model) => [
 			...['gemini', 'vertex_ai', 'openrouter/google'].map((p) => `${p}/${model}`),
@@ -3597,8 +3590,7 @@ const SOURCES = {
 		// (comma-separated) replaces it, so both come from envPaths. No other source reads these files.
 		paths: [],
 		envPaths: () => {
-			const dirs = process.env.OPENCODE_DATA_DIR?.split(',').map((p) => p.trim());
-			if (dirs) return dirs.filter(Boolean);
+			if (process.env.OPENCODE_DATA_DIR !== undefined) return envDirs('OPENCODE_DATA_DIR');
 			const xdg = process.env.XDG_DATA_HOME;
 			return [join(xdg && isAbsolute(xdg) ? xdg : join(HOME, '.local', 'share'), 'opencode')];
 		},

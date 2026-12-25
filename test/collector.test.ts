@@ -383,6 +383,27 @@ test('a leading ~ in CLAUDE_CONFIG_DIR and CODEX_HOME from the env file is HOME'
 	});
 });
 
+test('a leading ~ in T3CODE_HOME is HOME when T3 Code instance homes are looked up', async () => {
+	await withSandbox(async ({ env, home }) => {
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
+		await writeClaudeMessage(join(home, 'work'), Date.now() - HOUR_MS, [500]);
+		await mkdir(join(home, 'custom-t3', 'userdata'), { recursive: true });
+		await writeFile(
+			join(home, 'custom-t3', 'userdata', 'settings.json'),
+			JSON.stringify({
+				providerInstances: {
+					work: { driver: 'claudeAgent', config: { homePath: '~/work/.claude' } }
+				}
+			})
+		);
+		const { hourly } = await dryRun({ ...env, T3CODE_HOME: '~/custom-t3' });
+		assert.deepEqual(
+			hourly.map((r: { inputTokens: number }) => r.inputTokens),
+			[1000]
+		);
+	});
+});
+
 test('a Codex session archived after it was counted is not counted again', async () => {
 	await withSandbox(async ({ env, home }) => {
 		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));

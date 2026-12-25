@@ -381,25 +381,29 @@ test('a symlink to ~/.gemini/tmp in GEMINI_DATA_DIR reads its files once', async
 test('GEMINI_DATA_DIR adds dirs that are read like ~/.gemini/tmp', async () => {
 	await geminiSandbox(async ({ home, collect }) => {
 		const moved = join(home, 'moved');
-		await mkdir(join(moved, 'chats'), { recursive: true });
-		await writeFile(
-			join(moved, 'chats', 'session-x.json'),
-			JSON.stringify({
-				sessionId: 'sess-x',
-				messages: [
-					{
-						id: 'x-g1',
-						timestamp: new Date(Date.now() - 60_000).toISOString(),
-						type: 'gemini',
-						model: 'gemini-2.5-flash',
-						tokens: { input: 10, output: 5, total: 15 }
-					}
-				]
-			})
-		);
+		const writeChat = async (dir: string, id: string, input: number) => {
+			await mkdir(join(dir, 'chats'), { recursive: true });
+			await writeFile(
+				join(dir, 'chats', `session-${id}.json`),
+				JSON.stringify({
+					sessionId: `sess-${id}`,
+					messages: [
+						{
+							id: `${id}-g1`,
+							timestamp: new Date(Date.now() - 60_000).toISOString(),
+							type: 'gemini',
+							model: 'gemini-2.5-flash',
+							tokens: { input, output: 5, total: input + 5 }
+						}
+					]
+				})
+			);
+		};
+		await writeChat(moved, 'x', 10);
+		await writeChat(join(home, 'tilde'), 'y', 100);
 		const base = await collect();
-		const withEnv = await collect({ GEMINI_DATA_DIR: ` ${moved} ,` });
-		assert.equal(tokens(withEnv.snapshot) - tokens(base.snapshot), 15);
+		const withEnv = await collect({ GEMINI_DATA_DIR: ` ${moved} , ~/tilde,` });
+		assert.equal(tokens(withEnv.snapshot) - tokens(base.snapshot), 120);
 	});
 });
 
