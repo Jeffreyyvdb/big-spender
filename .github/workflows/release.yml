@@ -49,7 +49,7 @@ jobs:
       # short-lived publish token, which works once npmjs.com lists this workflow
       # as the package's trusted publisher. Provenance is attached automatically.
       # `npm publish` would run `prepublishOnly`, which repeats the build and tests this workflow already ran.
-      - run: release/node_modules/.bin/semantic-release
+      - run: PATH="$PWD/release/node_modules/.bin:$PATH" semantic-release
         env:
           npm_config_ignore_scripts: 'true'
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

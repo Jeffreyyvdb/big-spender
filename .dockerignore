@@ -4,3 +4,4 @@ dist
 .audit
 test
 *.tgz
+release
