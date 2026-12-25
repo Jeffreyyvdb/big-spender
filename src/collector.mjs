@@ -60,6 +60,11 @@ const PRICING_TTL_MS = DAY_MS;
 const POST_ATTEMPTS = 4;
 const CURSOR_DEVICE_ID = 'cursor';
 const CURSOR_PAGE_SIZE = 1000;
+// Cursor days before the last read's own day that the next hourly read asks for again.
+const CURSOR_REREAD_DAYS = 2;
+// Two hours short of a day, so that hourly runs, which the timer starts up to 5 minutes late, read
+// all 90 days at least every 24 hours.
+const CURSOR_FULL_READ_MS = 22 * HOUR_MS;
 // The server's date floor (EARLIEST_DATE in schema.ts); the backfill reads from here.
 const CURSOR_EARLIEST_MS = Date.parse('2020-01-01T00:00:00Z');
 
@@ -183,7 +188,9 @@ async function acquireLock() {
  * @typedef {{ provider: string, account?: string, window: string, resetsAt: string, peakPercent: number, hitAt?: string }} Limit
  * vibe holds, per hashed Mistral Vibe session id, [latest update, uncached input, cached input,
  * output]: the running totals already counted; see readVibe.
- * @typedef {{ version: number, files: Record<string, FileState>, seen: Record<string, Seen>, buckets: Record<string, Bucket>, limits?: Record<string, Limit>, fixes?: string[], rescan?: string[], cursorBackfills?: string[], vibe?: Record<string, number[]> }} State
+ * cursorKept holds the closed days of the last Cursor read; see keepCursor.
+ * @typedef {{ id: string, fullAt: number, readAt: number, days: Record<string, number>, buckets: Record<string, Bucket>, sum?: string }} CursorKept
+ * @typedef {{ version: number, files: Record<string, FileState>, seen: Record<string, Seen>, buckets: Record<string, Bucket>, limits?: Record<string, Limit>, fixes?: string[], rescan?: string[], cursorBackfills?: string[], cursorKept?: CursorKept, vibe?: Record<string, number[]> }} State
  * cursorBackfills holds a hash of each ingest URL and Cursor API key pair whose server stored the
  * account's full history. Hashed, because an ingest URL can carry a credential.
  */
@@ -296,6 +303,8 @@ function pruneState(state, cutoffMs) {
 	for (const [key, w] of Object.entries(state.limits ?? {})) {
 		if (Date.parse(w.resetsAt) < cutoffMs) delete state.limits[key];
 	}
+	// Left behind when the Cursor key was removed.
+	if (!(state.cursorKept?.readAt >= cutoffMs)) delete state.cursorKept;
 }
 
 // Same rule as mergeLimits in src/limits.ts (this file ships alone, so it cannot import it): one
@@ -3754,26 +3763,27 @@ async function cursorAccessToken(apiKey) {
 	return accessToken;
 }
 
-/**
- * Raw usage events with fromMs <= timestamp < toMs. Cursor gives events no unique id and its pages
- * can overlap, so instead of paging, a window holding more than one page is split in two.
- */
-async function cursorEvents(token, fromMs, toMs) {
+/** The first page of the usage events with fromMs <= timestamp < toMs, as Cursor answers it. */
+async function cursorPage(token, fromMs, toMs, pageSize) {
 	const body = await cursorRequest(
 		'/aiserver.v1.DashboardService/GetFilteredUsageEvents',
 		token,
-		{
-			page: 1,
-			pageSize: CURSOR_PAGE_SIZE,
-			startDate: String(fromMs),
-			endDate: String(toMs - 1)
-		},
+		{ page: 1, pageSize, startDate: String(fromMs), endDate: String(toMs - 1) },
 		{ 'connect-protocol-version': '1' }
 	);
 	// A failed call can still answer 200, with an error body that would read as an empty window.
 	if ('error' in body || 'code' in body || 'message' in body) {
 		throw new Error('Cursor answered with an error instead of usage events');
 	}
+	return body;
+}
+
+/**
+ * Raw usage events with fromMs <= timestamp < toMs. Cursor gives events no unique id and its pages
+ * can overlap, so instead of paging, a window holding more than one page is split in two.
+ */
+async function cursorEvents(token, fromMs, toMs) {
+	const body = await cursorPage(token, fromMs, toMs, CURSOR_PAGE_SIZE);
 	// Connect leaves out empty fields, so a window without events answers {}.
 	const total = Number(body.totalUsageEventsCount ?? 0);
 	const events = body.usageEventsDisplay ?? [];
@@ -3881,23 +3891,118 @@ function cursorBuckets(events) {
 	return buckets;
 }
 
+/** The first day the read after one at `readAt` asks for again. Whole UTC days, as the server replaces. */
+const cursorRereadFrom = (readAt) => (Math.floor(readAt / DAY_MS) - CURSOR_REREAD_DAYS) * DAY_MS;
+
+/**
+ * Covers every field, so a kept day changed by anything but keepCursor is never sent. A version
+ * that keeps or parses the days differently must change what is hashed, to drop the older ones.
+ */
+const cursorKeptSum = ({ id, fullAt, readAt, days, buckets }) =>
+	shortHash(JSON.stringify([id, fullAt, readAt, days, buckets]));
+
+/**
+ * The kept days when this run may build on them, or null when it must read everything. Counting
+ * from the last read's day, not today's, means a day is read once more after the two days that
+ * follow it have ended, and a gap between runs leaves no day unread.
+ * @param {any} kept @param {string} id @param {number} nowMs
+ * @returns {CursorKept | null}
+ */
+function usableCursorKept(kept, id, nowMs) {
+	if (!isObject(kept) || kept.id !== id || kept.sum !== cursorKeptSum(kept)) return null;
+	// A read from the future means the clock went back, so its age says nothing.
+	if (kept.readAt > nowMs || nowMs - kept.fullAt >= CURSOR_FULL_READ_MS) return null;
+	return kept;
+}
+
+/**
+ * Whether Cursor still counts as many events in the kept days as when they were read. Anything
+ * but a clear yes, a failed request included, is a no: the caller then reads everything.
+ * @param {CursorKept} kept
+ */
+async function cursorCountHolds(token, kept, coverageStartMs) {
+	const body = await cursorPage(token, coverageStartMs, cursorRereadFrom(kept.readAt), 1).catch(
+		() => null
+	);
+	if (!body) return false;
+	// Connect leaves out empty fields, so no events means no count either.
+	const none = body.totalUsageEventsCount === undefined && body.usageEventsDisplay === undefined;
+	const total = none ? 0 : body.totalUsageEventsCount;
+	let expected = 0;
+	for (const [day, n] of Object.entries(kept.days)) {
+		if (Number(day) >= coverageStartMs) expected += n;
+	}
+	return String(total) === String(expected);
+}
+
+/**
+ * What the next run needs from this read: the days it will not ask for again, and how many
+ * events Cursor listed on each, with those that carry no tokens.
+ * @param {Record<string, Bucket>} buckets
+ * @param {Record<string, number>} days
+ * @param {{ id: string, fullAt: number, nowMs: number, coverageStartMs: number }} read
+ * @returns {CursorKept}
+ */
+function keepCursor(buckets, days, { id, fullAt, nowMs, coverageStartMs }) {
+	const before = cursorRereadFrom(nowMs);
+	const closed = (record) =>
+		Object.fromEntries(
+			Object.entries(record).filter(([key]) => {
+				const ms = Number(key.split('|')[0]);
+				return ms >= coverageStartMs && ms < before;
+			})
+		);
+	const kept = { id, fullAt, readAt: nowMs, days: closed(days), buckets: closed(buckets) };
+	return { ...kept, sum: cursorKeptSum(kept) };
+}
+
 /**
  * The Cursor account's snapshot. Until a backfill has been posted it covers all history;
- * after that the same 90 days as the device snapshot, since the server keeps older days.
+ * after that the same 90 days as the device snapshot, since the server keeps older days. With
+ * usable kept days, and as many events in them as before, only the days after them are read.
+ * `keep` is what to store for the next run: nothing for an account whose 90 days fit in one page,
+ * because one request reads them all.
+ * @param {string} apiKey
+ * @param {{ id: string, backfill: boolean, kept: unknown, nowMs: number, coverageStartMs: number }} opts
  */
-async function cursorSnapshot(apiKey, backfill, nowMs, coverageStartMs) {
+async function cursorSnapshot(apiKey, { id, backfill, kept: stored, nowMs, coverageStartMs }) {
+	let kept = backfill ? null : usableCursorKept(stored, id, nowMs);
 	const token = await cursorAccessToken(apiKey);
-	const raw = await cursorEvents(token, backfill ? CURSOR_EARLIEST_MS : coverageStartMs, nowMs + 1);
+	if (kept && !(await cursorCountHolds(token, kept, coverageStartMs))) {
+		log('older Cursor usage changed or could not be checked; reading all 90 days again');
+		kept = null;
+	}
+	const fromMs = kept
+		? cursorRereadFrom(kept.readAt)
+		: backfill
+			? CURSOR_EARLIEST_MS
+			: coverageStartMs;
+	const raw = await cursorEvents(token, fromMs, nowMs + 1);
 	const events = raw.map(parseCursorEvent).filter((e) => e !== null);
 	let firstMs = coverageStartMs;
 	for (const e of events) firstMs = Math.min(firstMs, Math.floor(e.ts / DAY_MS) * DAY_MS);
-	return buildSnapshot(cursorBuckets(events), (b) => b.cost, {
+	const buckets = { ...kept?.buckets, ...cursorBuckets(events) };
+	const built = buildSnapshot(buckets, (b) => b.cost, {
 		deviceId: CURSOR_DEVICE_ID,
 		pricingSource: 'cursor',
 		providers: ['claude', 'codex', 'cursor'],
 		nowMs,
 		coverageStartMs: firstMs
 	});
+	/** @type {Record<string, number>} */
+	const days = { ...kept?.days };
+	let listed = 0;
+	for (const e of raw) {
+		const day = Math.floor(Number(e.timestamp) / DAY_MS) * DAY_MS;
+		if (day < coverageStartMs) continue;
+		days[day] = (days[day] ?? 0) + 1;
+		listed++;
+	}
+	const keep =
+		kept || listed > CURSOR_PAGE_SIZE
+			? keepCursor(buckets, days, { id, fullAt: kept?.fullAt ?? nowMs, nowMs, coverageStartMs })
+			: undefined;
+	return { ...built, keep };
 }
 
 // ---------------------------------------------------------------------------
@@ -4062,7 +4167,13 @@ async function main() {
 		if (cursorKey) {
 			try {
 				assertHeaderSafe(cursorKey, 'BIG_SPENDER_CURSOR_API_KEY');
-				cursor = await cursorSnapshot(cursorKey, backfill, nowMs, coverageStartMs);
+				cursor = await cursorSnapshot(cursorKey, {
+					id: backfillId,
+					backfill,
+					kept: state.cursorKept,
+					nowMs,
+					coverageStartMs
+				});
 			} catch (err) {
 				cursorError = new Error(`Cursor: ${err?.message ?? err}`);
 			}
@@ -4076,6 +4187,14 @@ async function main() {
 			}
 			if (cursorError) throw cursorError;
 			return;
+		}
+		if (cursor && (cursor.keep || state.cursorKept)) {
+			// Saved before the posts: it records what Cursor answered, not what the server has. Every
+			// snapshot carries all 90 days, so the next one makes up for a failed post.
+			state.cursorKept = cursor.keep;
+			await saveState(state).catch((err) =>
+				log(`warning: could not keep the Cursor days for the next run: ${err?.message ?? err}`)
+			);
 		}
 		await deliver(device.snapshot);
 		if (cursorError) throw cursorError;
