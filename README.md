@@ -61,8 +61,8 @@ turns all of this off: no file above is read and no keyring entry is read or `ag
 `BIG_SPENDER_AGY` names the `agy` binary, or `off` stops only that. With no key for the hash, the
 collector does not poll at all and warns. The key is the ingest token, or in local mode
 `BIG_SPENDER_ACCOUNT_KEY`, and it is missing in a `--dry-run`, `--summary`, `big-spender status` or
-`push` on a machine not set up yet; limits from the logs still come through. A `push` given a different token at its prompt
-sends the limits without accounts, since the hashes were keyed with the other one.
+`push` on a machine not set up yet; limits from the logs still come through. A `push` given a different token at its prompt,
+or run on a machine in local mode, sends the limits without accounts, since the hashes were keyed with the other key.
 
 With `install --local` nothing is sent to a server at all. The snapshots stay in a folder on the
 machine. See [Local only](#local-only) for the few network calls that remain.
