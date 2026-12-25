@@ -3646,6 +3646,17 @@ async function scan(state, resolvePrice, cutoffMs, sources, polled) {
 
 const round = (n, d = 6) => Math.round(n * 10 ** d) / 10 ** d;
 
+const PRIVATE_PATH = /(^|[^a-z])arn:|:\/\/|^\/|(^|\/)projects\/|^[^/]*\.[a-z]{2,}(:\d+)?\//i;
+
+// A model name can be a cloud resource id or gateway URL, which may carry an account id, so only
+// its last segment leaves the machine. Applied here so it covers every provider and names already
+// in saved state. The server has the same rule in src/model-name.ts.
+function publicModelName(model) {
+	if (!PRIVATE_PATH.test(model)) return model;
+	const last = model.split(/[?#]/)[0].split('/').filter(Boolean).at(-1) ?? '';
+	return (/(^|[^a-z])arn:/i.test(last) ? last.split(':').at(-1) : last) || 'unknown';
+}
+
 /**
  * @param {Record<string, Bucket>} buckets
  * @param {(b: Bucket, provider: string, model: string, tier: number) => Cost} costFor
@@ -3661,13 +3672,14 @@ function buildSnapshot(
 	/** @type {Map<string, any>} */
 	const rows = new Map();
 	for (const [key, b] of Object.entries(buckets)) {
-		const [hourStr, provider, model, tierStr] = key.split('|');
+		const [hourStr, provider, rawModel, tierStr] = key.split('|');
+		const model = publicModelName(rawModel);
 		const hourMs = Number(hourStr);
 		if (hourMs < coverageStartMs) continue;
 		const daily = hourMs < hourlyCutoff;
 		const start = daily ? Math.floor(hourMs / DAY_MS) * DAY_MS : hourMs;
 		const rowKey = `${start}|${daily ? 'd' : 'h'}|${provider}|${model}`;
-		const c = costFor(b, provider, model, Number(tierStr));
+		const c = costFor(b, provider, rawModel, Number(tierStr));
 		let row = rows.get(rowKey);
 		if (!row) {
 			row = {

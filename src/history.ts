@@ -1,4 +1,5 @@
 import { mergeLimits } from './limits.ts';
+import { publicModelName } from './model-name.ts';
 import { MAX_ROWS, usageRowSchema, type UsageRow, type UsageSnapshot } from './schema.ts';
 
 const DAY_MS = 86_400_000;
@@ -83,11 +84,16 @@ const isEmpty = (r: UsageRow) =>
 	!r.costUsd.cacheWrite &&
 	!r.costUsd.output;
 
+// Older collectors sent resource ids as they were, so stored and incoming rows are both renamed.
+// Stored ones then match the rows a newer collector sends for the same day.
+const withPublicNames = (rows: UsageRow[]) =>
+	rows.map((r) => ({ ...r, model: publicModelName(r.model) }));
+
 export function mergeSnapshots(
 	stored: UsageSnapshot | undefined,
 	next: UsageSnapshot
 ): { snapshot: UsageSnapshot; droppedDays: number } {
-	const sorted = [...next.hourly].sort(compareRows);
+	const sorted = withPublicNames(next.hourly).sort(compareRows);
 	const fresh = sorted.filter(hasTokens);
 	const limits = mergeLimits(stored?.limits, next.limits);
 	const withLimits = limits.length ? { limits } : {};
@@ -95,7 +101,7 @@ export function mergeSnapshots(
 	if (!stored) return { snapshot: { ...rest, hourly: fresh, ...withLimits }, droppedDays: 0 };
 
 	const reported = new Set(sorted.map(keyOf));
-	const kept = [...group(stored.hourly)]
+	const kept = [...group(withPublicNames(stored.hourly))]
 		.filter(([key]) => !reported.has(key))
 		.flatMap(([, rows]) => rollUp(rows))
 		.sort(compareRows);
