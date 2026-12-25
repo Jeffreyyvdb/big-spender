@@ -210,3 +210,60 @@ test('the page opens with the 30-day sentences, and escapes machine names', () =
 	assert.doesNotMatch(renderPage(summary), /usage limit/i);
 	assert.doesNotMatch(renderPage(summarize([], NOW, CONFIG)), /peaking/);
 });
+
+const TRICKY_COSTS = [
+	0, -0, 1e-9, -1e-9, 0.004, 0.005, 0.045, 1.005, 9.994, 9.995, 9.999, 10, 10.5, 11.5, 99.995,
+	999.5, 999.994, 999.995, 999.999, 1000, 1234.5, 999_999.995, 1e6, 1e9, 1_234_567_890.125, 1e15,
+	-0.004, -5, -1234.567
+];
+
+test('money and dates read exactly as toLocaleString writes them', () => {
+	const usd = (n: number, digits: number) =>
+		`$${n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+	const date = (iso: string) =>
+		new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+
+	// One point per day of a leap year, so every date and every cost shows up in a title.
+	const series = Array.from({ length: 366 }, (_, i) => ({
+		start: new Date(Date.UTC(2028, 0, 1 + i)).toISOString(),
+		cost: TRICKY_COSTS[i] ?? i * 7.919,
+		tokens: 0
+	}));
+	const summary = summarize([snap('mac', [['2026-11-14', 'claude', 1]])], NOW, CONFIG);
+	const base = summary.ranges['30d'];
+	summary.ranges['30d'] = { ...base, series, sessions: 1_234_567 };
+	const html = renderPage(summary);
+	assert.deepEqual(
+		[...html.matchAll(/title="([^"]*)"/g)].map((m) => m[1]),
+		series.map((p) => `${date(p.start)}: ${usd(p.cost, 2)}`)
+	);
+	assert.ok(html.includes(`<p>${(1_234_567).toLocaleString('en-US')} sessions`));
+
+	for (const totalCost of TRICKY_COSTS) {
+		for (const point of [series[59], series[365]]) {
+			const range = { ...base, totalCost, series: [{ ...point, cost: Math.abs(totalCost) || 1 }] };
+			const { total } = insights(range).sentences;
+			const peak = range.series[0].cost;
+			assert.equal(total.figure, usd(totalCost, totalCost < 10 ? 2 : 0));
+			assert.ok(
+				total.after.endsWith(`at ${usd(peak, peak < 10 ? 2 : 0)} on ${date(point.start)}.`)
+			);
+		}
+	}
+});
+
+test('rendering a page again builds no formatters', (t) => {
+	const summary = summarize([snap('mac', [['2026-11-14', 'claude', 80]])], NOW, CONFIG);
+	renderPage(summary);
+	const calls = [
+		t.mock.method(Number.prototype, 'toLocaleString'),
+		t.mock.method(Date.prototype, 'toLocaleDateString'),
+		t.mock.method(Intl, 'NumberFormat'),
+		t.mock.method(Intl, 'DateTimeFormat')
+	];
+	assert.match(renderPage(summary), /Nov 14: \$80\.00/);
+	assert.deepEqual(
+		calls.map((c) => c.mock.callCount()),
+		[0, 0, 0, 0]
+	);
+});

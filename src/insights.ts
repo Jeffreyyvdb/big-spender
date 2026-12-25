@@ -3,6 +3,7 @@
 // browser. Drawing it is up to the caller.
 import { AGENTS, groupAgents } from './agents.ts';
 import { OTHER } from './devices.ts';
+import { dayLabel, usd, wholeUsd } from './format.ts';
 import type { LimitsSummary } from './limits.ts';
 import type { UsageProvider, UsageRange } from './schema.ts';
 import type { Bucket, DeviceLine, RangeSummary } from './summary.ts';
@@ -94,13 +95,7 @@ export function limitsForRange(limits: LimitsSummary, range: RangeSummary): Rang
 	});
 }
 
-const usd = (n: number) => {
-	const digits = n < 10 ? 2 : 0;
-	return `$${n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
-};
-
-const day = (iso: string) =>
-	new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const roughUsd = (n: number) => (n < 10 ? usd(n) : wholeUsd(n));
 
 const ranked = <T extends InsightPart>(parts: T[]): T[] =>
 	parts
@@ -182,11 +177,11 @@ export function insights(
 		sentences: {
 			total: {
 				before: `${subject} used `,
-				figure: peak === null ? 'no' : usd(range.totalCost),
+				figure: peak === null ? 'no' : roughUsd(range.totalCost),
 				after:
 					peak === null
 						? ` AI tokens ${period}.`
-						: ` of AI tokens ${period}, peaking at ${usd(max)} ${range.bucket === 'week' ? 'in the week of' : 'on'} ${day(points[peak].start)}.`
+						: ` of AI tokens ${period}, peaking at ${roughUsd(max)} ${range.bucket === 'week' ? 'in the week of' : 'on'} ${dayLabel(points[peak].start)}.`
 			},
 			agent: leader(agents, (a) =>
 				a.name === OTHER.name ? 'was a mix of small agents' : `was ${a.name}`
