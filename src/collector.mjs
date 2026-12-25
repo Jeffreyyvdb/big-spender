@@ -317,39 +317,57 @@ const LIMIT_TIMES_TO = Date.parse('2100-01-01T00:00:00Z');
 const plausibleTime = (ms) => ms >= LIMIT_TIMES_FROM && ms < LIMIT_TIMES_TO;
 
 // Codex reports its limits on every token_count line, so addLimit must not walk every stored
-// window. This index, kept beside state.limits and never saved, groups the records by provider,
-// window and a LIMIT_SLOT_MS stretch of reset time. A record more than three slacks from a reported
-// reset cannot change what addLimit does: the account's own record is within one slack of the
-// report and can put the kept reset up to one slack earlier, a record without an account joins
-// within one slack of that, and another account's record only competes for it from nearer still.
-// So the report's slot and the two beside it hold everything that matters.
+// window. This index, never saved, groups the records of state.limits by provider, window and a
+// LIMIT_SLOT_MS stretch of reset time. A record more than three slacks from a reported reset cannot
+// change what addLimit does: the account's own record is within one slack of the report and can put
+// the kept reset up to one slack earlier, a record without an account joins within one slack of
+// that, and another account's record only competes for it from nearer still. So the report's slot
+// and the two beside it hold everything that matters.
+//
+// The index cannot go stale. limitIndex puts a proxy in place of state.limits, and any write
+// through it drops the index, which the next call rebuilds; a new object in state.limits gets its
+// own. Only addLimit writes around the proxy. Records are frozen, so none can change slot in place.
 const LIMIT_SLOT_MS = 3 * RESET_SLACK_MS;
-/** @type {WeakMap<Record<string, Limit>, { slots: Map<string, Map<string, { key: string, l: Limit, ms: number, order: number }>>, next: number }>} */
 const limitIndexes = new WeakMap();
 const limitSlot = (provider, window, ms) =>
 	`${provider}|${window}|${Math.floor(ms / LIMIT_SLOT_MS)}`;
 
-function indexLimit(index, key, l) {
+function indexLimit(slots, key, l, order) {
 	const ms = Date.parse(l.resetsAt);
 	const slot = limitSlot(l.provider, l.window, ms);
-	if (!index.slots.has(slot)) index.slots.set(slot, new Map());
-	index.slots.get(slot).set(key, { key, l, ms, order: index.next++ });
+	if (!slots.has(slot)) slots.set(slot, new Map());
+	slots.get(slot).set(key, { key, l: Object.freeze(l), ms, order });
 }
 
-function limitIndex(limits) {
-	let index = limitIndexes.get(limits);
+function limitIndex(state) {
+	let index = limitIndexes.get(state.limits);
 	if (!index) {
-		index = { slots: new Map(), next: 0 };
-		for (const [key, l] of Object.entries(limits)) indexLimit(index, key, l);
-		limitIndexes.set(limits, index);
+		const limits = state.limits ?? {};
+		index = { limits, slots: null, next: 0 };
+		const dropping =
+			(op) =>
+			(...args) => {
+				index.slots = null;
+				return op(...args);
+			};
+		// An assignment reaches the defineProperty trap too.
+		state.limits = new Proxy(limits, {
+			defineProperty: dropping(Reflect.defineProperty),
+			deleteProperty: dropping(Reflect.deleteProperty)
+		});
+		limitIndexes.set(state.limits, index);
+	}
+	if (!index.slots) {
+		const slots = new Map();
+		for (const [key, l] of Object.entries(index.limits)) indexLimit(slots, key, l, index.next++);
+		index.slots = slots;
 	}
 	return index;
 }
 
 // In the order of state.limits, which settles a tie between two records of one account. An entry
-// whose record has since been deleted or replaced is skipped, so nothing has to remove entries.
-function limitsNear(limits, provider, window, ms) {
-	const { slots } = limitIndex(limits);
+// whose record addLimit has since deleted or replaced is skipped, so nothing has to remove entries.
+function limitsNear({ limits, slots }, provider, window, ms) {
 	return [ms - LIMIT_SLOT_MS, ms, ms + LIMIT_SLOT_MS]
 		.flatMap((at) => [...(slots.get(limitSlot(provider, window, at))?.values() ?? [])])
 		.filter(({ key, l }) => limits[key] === l)
@@ -367,8 +385,9 @@ function addLimit(state, w) {
 	let resetsAtMs = Math.floor(w.resetsAtMs / MINUTE_MS) * MINUTE_MS;
 	if (!plausibleTime(resetsAtMs) || !/^[a-z0-9_]{1,40}$/.test(window)) return;
 	if (w.hitMs !== undefined && !plausibleTime(w.hitMs)) return;
-	state.limits ??= {};
-	const sameWindow = limitsNear(state.limits, w.provider, window, resetsAtMs);
+	const index = limitIndex(state);
+	const { limits } = index;
+	const sameWindow = limitsNear(index, w.provider, window, resetsAtMs);
 	const near = sameWindow
 		.map((r) => ({ ...r, gap: Math.abs(r.ms - resetsAtMs) }))
 		.filter((r) => r.gap <= RESET_SLACK_MS)
@@ -397,7 +416,7 @@ function addLimit(state, w) {
 		same = host ? [host] : [];
 	}
 	const account = w.account ?? same[0]?.l.account;
-	for (const { key } of same) delete state.limits[key];
+	for (const { key } of same) delete limits[key];
 	// A record without an account never moves the reset of the account it joins.
 	const resets = [
 		{ account: w.account, ms: resetsAtMs },
@@ -410,7 +429,10 @@ function addLimit(state, w) {
 	);
 	const percent = Math.min(100, Math.max(0, w.percent));
 	const key = `${w.provider}|${window}|${resetsAtMs}${account ? `|${account}` : ''}`;
-	state.limits[key] = {
+	// Only in a damaged state is there still a record here. It keeps its place in the order, so the
+	// index has to be rebuilt.
+	const taken = key in limits;
+	limits[key] = {
 		provider: w.provider,
 		...(account ? { account } : {}),
 		window,
@@ -418,7 +440,8 @@ function addLimit(state, w) {
 		peakPercent: Math.max(percent, ...same.map(({ l }) => l.peakPercent)),
 		...(hits.length ? { hitAt: new Date(Math.min(...hits)).toISOString() } : {})
 	};
-	indexLimit(limitIndex(state.limits), key, state.limits[key]);
+	if (taken) index.slots = null;
+	else indexLimit(index.slots, key, limits[key], index.next++);
 	return { window, resetsAtMs, account };
 }
 

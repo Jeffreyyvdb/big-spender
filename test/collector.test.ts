@@ -11,7 +11,7 @@ import { gunzipSync } from 'node:zlib';
 import { createBigSpender } from '../src/server/index.ts';
 import { usageSnapshotSchema } from '../src/schema.ts';
 import { createHttpServer } from '../src/serve.ts';
-import { run, seedPricing, withSandbox, type Sandbox } from './helpers.ts';
+import { run, seedPricing, withSandbox, withTempDir, type Sandbox } from './helpers.ts';
 
 const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 
@@ -693,6 +693,164 @@ test('a Codex limit line does not walk every stored window', async () => {
 		// A few per stored window and per line. Walking them for each line takes 500,000.
 		const parsed = Number(await readFile(out, 'utf8'));
 		assert.ok(parsed > 0 && parsed < 10 * (stored.length + reports.length), `parsed ${parsed}`);
+	});
+});
+
+type LimitReport = {
+	provider: string;
+	account?: string;
+	window: string;
+	resetsAtMs: number;
+	percent: number;
+	hitMs?: number;
+};
+type LimitState = { limits?: Record<string, StoredLimit> };
+type LimitCode = {
+	addLimit(state: LimitState, w: LimitReport): unknown;
+	codexLimits(state: LimitState, line: { timestamp: string }, rateLimits: unknown): void;
+	codexRefusal(state: LimitState, ts: number, polled: LimitReport[]): void;
+	antigravityRefusal(
+		state: LimitState,
+		refusal: { ts: number; resetsAtMs: number; account?: string }
+	): void;
+	pruneState(state: LimitState, cutoffMs: number): void;
+	loadState(): Promise<LimitState>;
+	saveState(state: LimitState): Promise<void>;
+};
+
+// Imports the collector's own functions, with its cache in `dir`. With `linear` its index is
+// replaced by the walk over every stored window that it must give the same answers as.
+async function importLimitCode(dir: string, linear: boolean): Promise<LimitCode> {
+	let source = await readFile(COLLECTOR, 'utf8');
+	const swap = (from: string, to: string, text: string) => {
+		const [start, end] = [source.indexOf(from), source.indexOf(to)];
+		assert.ok(start > 0 && end > start, `the collector no longer has ${from}`);
+		source = source.slice(0, start) + text + source.slice(end);
+	};
+	if (linear) {
+		swap(
+			'const LIMIT_SLOT_MS',
+			'/**\n * Returns the window name, reset time and account',
+			`const limitIndex = (state) => ({ limits: (state.limits ??= {}) });
+			const indexLimit = () => {};
+			const limitsNear = ({ limits }, provider, window) =>
+				Object.entries(limits)
+					.filter(([, l]) => l.provider === provider && l.window === window)
+					.map(([key, l]) => ({ key, l, ms: Date.parse(l.resetsAt) }));
+			`
+		);
+	}
+	source = source.replace(
+		/\nmain\(\)\.catch\([\s\S]*$/,
+		'\nexport { addLimit, codexLimits, codexRefusal, antigravityRefusal, pruneState, loadState, saveState };\n'
+	);
+	await mkdir(dir, { recursive: true });
+	const file = join(dir, 'collector.mjs');
+	await writeFile(file, source);
+	const before = process.env.XDG_CACHE_HOME;
+	process.env.XDG_CACHE_HOME = dir;
+	try {
+		return await import(pathToFileURL(file).href);
+	} finally {
+		if (before === undefined) delete process.env.XDG_CACHE_HOME;
+		else process.env.XDG_CACHE_HOME = before;
+	}
+}
+
+test('the limit index gives the same state as walking every stored window', async () => {
+	await withTempDir(async (dir) => {
+		const indexed = await importLimitCode(join(dir, 'indexed'), false);
+		const linear = await importLimitCode(join(dir, 'linear'), true);
+		const MIN = 60_000;
+		const T0 = Date.parse('2026-10-01T00:00:00Z');
+		let seed = 1;
+		const random = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x80000000;
+		const pick = <T>(from: T[]) => from[Math.floor(random() * from.length)];
+
+		for (let round = 0; round < 200; round++) {
+			const accounts = pick([[undefined], ['a', undefined], ['b', 'a', 'B', undefined]]);
+			const centres = Array.from(
+				{ length: pick([1, 3, 12]) },
+				() => T0 + pick([0, 1, 2, 9]) * HOUR
+			);
+			const step = pick([1, 1000, MIN]);
+			// Up to seven minutes either side, so resets fall just inside and outside the slack.
+			const reset = () => pick(centres) + Math.floor(((random() * 14 - 7) * MIN) / step) * step;
+			const report = (): LimitReport => ({
+				provider: pick(['codex', 'codex', 'antigravity']),
+				account: pick(accounts),
+				window: pick(['five_hour', 'five_hour', 'seven_day', 'Bad name']),
+				resetsAtMs: random() < 0.02 ? pick([NaN, 0, T0 * 1000]) : reset(),
+				percent: pick([0, 40, 100, 130, random() * 100]),
+				...(random() < 0.2 ? { hitMs: pick([reset() - HOUR, NaN]) } : {})
+			});
+			const record = (): [string, StoredLimit] => {
+				const account = pick(accounts);
+				const l = {
+					provider: 'codex',
+					...(account ? { account } : {}),
+					window: 'five_hour',
+					resetsAt: random() < 0.05 ? 'damaged' : iso(reset()),
+					peakPercent: 10
+				};
+				// Damaged: a key that names another reset than its record.
+				return [random() < 0.3 ? limitKey({ ...l, resetsAt: iso(reset()) }) : limitKey(l), l];
+			};
+			const start = JSON.stringify({
+				version: 1,
+				seen: {},
+				buckets: {},
+				limits: Object.fromEntries(Array.from({ length: pick([0, 4, 30]) }, record)),
+				fixes: ['claude-final-output', 'usage-limits', 'codex-refusals']
+			});
+			let state: LimitState = JSON.parse(start);
+			let expected: LimitState = JSON.parse(start);
+			let last = report();
+			for (let i = 0; i < 120; i++) {
+				const both = (change: (code: LimitCode, state: LimitState) => unknown) =>
+					assert.deepEqual(change(indexed, state), change(linear, expected));
+				const kind = random();
+				if (kind < 0.6) {
+					if (random() < 0.7) last = report();
+					both((code, s) => code.addLimit(s, last));
+				} else if (kind < 0.75) {
+					const [ms, used_percent] = [reset(), random() * 110];
+					const primary = { used_percent, window_minutes: 300, resets_at: ms / 1000 };
+					both((code, s) => code.codexLimits(s, { timestamp: iso(ms - HOUR) }, { primary }));
+				} else if (kind < 0.8) {
+					const [ts, polled] = [reset() - HOUR, [report(), { ...report(), window: 'seven_day' }]];
+					both((code, s) => code.codexRefusal(s, ts, polled));
+				} else if (kind < 0.85) {
+					const [resetsAtMs, account] = [reset(), pick(accounts)];
+					const refusal = { ts: resetsAtMs - HOUR, resetsAtMs, account };
+					both((code, s) => code.antigravityRefusal(s, refusal));
+				} else if (kind < 0.87) {
+					const cutoff = reset();
+					both((code, s) => code.pruneState(s, cutoff));
+				} else if (kind < 0.93) {
+					// Written directly, not through addLimit.
+					const [key, l] = record();
+					both((_, s) => void ((s.limits ??= {})[key] = { ...l }));
+				} else if (kind < 0.96) {
+					const key = pick(Object.keys(expected.limits ?? {}));
+					both((_, s) => void delete s.limits?.[key]);
+				} else if (kind < 0.98) {
+					const [key, l] = record();
+					both((_, s) => void (s.limits = { ...s.limits, [key]: { ...l } }));
+				} else {
+					await indexed.saveState(state);
+					await linear.saveState(expected);
+					state = await indexed.loadState();
+					expected = await linear.loadState();
+				}
+				assert.equal(JSON.stringify(state), JSON.stringify(expected), `round ${round}, step ${i}`);
+			}
+		}
+
+		// The one change the index could not see: a stored record moved to another reset in place.
+		const state: LimitState = {};
+		indexed.addLimit(state, { provider: 'codex', window: 'a', resetsAtMs: T0, percent: 1 });
+		assert.throws(() => (Object.values(state.limits ?? {})[0].resetsAt = iso(0)), TypeError);
 	});
 });
 
