@@ -354,7 +354,7 @@ export async function install(args: string[], ctx: Context): Promise<number> {
 	const envText = local
 		? upsertEnv(removeEnv(base, SERVER_KEYS), {
 				BIG_SPENDER_DEVICE_ID: deviceId,
-				BIG_SPENDER_LOCAL_DIR: paths.localDir,
+				BIG_SPENDER_LOCAL_DIR: existing.localDir || paths.localDir,
 				BIG_SPENDER_ACCOUNT_KEY: existing.accountKey || randomBytes(32).toString('hex'),
 				...cursorSetting
 			})

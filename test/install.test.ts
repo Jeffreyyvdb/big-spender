@@ -513,6 +513,24 @@ test('install --local writes no URL or token, never prompts and keeps its accoun
 	});
 });
 
+test('a rerun keeps a BIG_SPENDER_LOCAL_DIR the user changed', async () => {
+	await withSandbox(async (box) => {
+		const first = harness(box);
+		assert.equal(await main(['install', '--device', 'laptop', '--local'], first.ctx), 0);
+
+		const file = join(box.env.XDG_CONFIG_HOME, 'big-spender', 'env');
+		const custom = join(box.home, 'usage');
+		const edited = upsertEnv(await readFile(file, 'utf8'), { BIG_SPENDER_LOCAL_DIR: custom });
+		await writeFile(file, edited);
+
+		for (const args of [['install'], ['install', '--local']]) {
+			const { ctx, err } = harness(box);
+			assert.equal(await main(args, ctx), 0, err.join('\n'));
+			assert.equal(await readFile(file, 'utf8'), edited, args.join(' '));
+		}
+	});
+});
+
 test('install --local on a machine that posted to a server drops the URL and token and keeps other lines', async () => {
 	await withSandbox(async (box) => {
 		await writeLegacy(box);
