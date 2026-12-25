@@ -2268,7 +2268,10 @@ async function* sessionEvents(dir) {
 	}
 }
 
-const fromEnv = (name, ...rest) => (process.env[name] ? [join(process.env[name], ...rest)] : []);
+const fromEnv = (name, ...rest) => {
+	const home = envHome(name);
+	return home ? [join(home, ...rest)] : [];
+};
 
 // CLAUDE_CONFIG_DIR and each T3 Code Claude instance home keep their sessions in their own projects
 // folder, often one per account. A folder that resolves to a default one or to one listed before

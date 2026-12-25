@@ -360,6 +360,29 @@ test('archived Codex sessions are counted, under HOME and under CODEX_HOME', asy
 	});
 });
 
+test('a leading ~ in CLAUDE_CONFIG_DIR and CODEX_HOME from the env file is HOME', async () => {
+	await withSandbox(async ({ env, home }) => {
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
+		await writeClaudeMessage(join(home, 'work'), Date.now() - HOUR_MS, [500]);
+		await writeCodexRollout(join(home, '.codex-work', 'sessions'), 300);
+		const configDir = join(env.XDG_CONFIG_HOME, 'big-spender');
+		await mkdir(configDir, { recursive: true });
+		await writeFile(
+			join(configDir, 'env'),
+			'CLAUDE_CONFIG_DIR=~/work/.claude\nCODEX_HOME=~/.codex-work\n',
+			{ mode: 0o600 }
+		);
+		const rows = (await dryRun(env)).hourly.map((r: { provider: string; inputTokens: number }) => [
+			r.provider,
+			r.inputTokens
+		]);
+		assert.deepEqual(rows.sort(), [
+			['claude', 1000],
+			['codex', 300]
+		]);
+	});
+});
+
 test('a Codex session archived after it was counted is not counted again', async () => {
 	await withSandbox(async ({ env, home }) => {
 		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
