@@ -3024,7 +3024,14 @@ function opencodeModelName(id) {
 	return clean(!name || name.includes('@') ? 'local' : name);
 }
 
-function countOpenCode(ctx, provider, m) {
+const opencodeBucketKey = (provider, c) =>
+	bucketKey(Math.floor(c[0] / HOUR_MS) * HOUR_MS, provider, c[6], c[1]);
+
+/**
+ * `left` collects, per session, the buckets a message of it moved out of; see dropLeftSessions.
+ * @param {Map<string, Set<string>>} left
+ */
+function countOpenCode(ctx, provider, m, left) {
 	if (typeof m.model !== 'string' || !m.model || typeof m.upstream !== 'string') return;
 	// Claude Code writes its own transcript of these turns, and the claude source reads it.
 	if (m.upstream === 'claude-agent') return;
@@ -3072,16 +3079,29 @@ function countOpenCode(ctx, provider, m) {
 		add(counted, 1);
 		ctx.state.seen[key] = counted;
 	} else delete ctx.state.seen[key];
-	// The session leaves the bucket the message left, unless another of its messages is there.
-	const bucketOf = (c) => bucketKey(Math.floor(c[0] / HOUR_MS) * HOUR_MS, provider, c[6], c[1]);
-	const left = prev && bucketOf(prev);
-	if (left && (!counted || bucketOf(counted) !== left) && ctx.state.buckets[left]) {
-		const stays = Object.entries(ctx.state.seen).some(
-			([k, v]) => k.startsWith('o:') && Array.isArray(v) && v[8] === session && bucketOf(v) === left
-		);
-		if (!stays) {
-			const b = ctx.state.buckets[left];
-			b.sessions = b.sessions.filter((s) => s !== session);
+	const from = prev && opencodeBucketKey(provider, prev);
+	if (from && (!counted || opencodeBucketKey(provider, counted) !== from)) {
+		if (!left.has(session)) left.set(session, new Set());
+		left.get(session).add(from);
+	}
+}
+
+/**
+ * A session leaves the bucket its message left, unless another of its messages is there. Checked
+ * once for all messages, after they are counted: a new price tier can move thousands in one run,
+ * and each check reads every message in the state.
+ * @param {Map<string, Set<string>>} left
+ */
+function dropLeftSessions(ctx, provider, left) {
+	if (!left.size) return;
+	for (const [key, v] of Object.entries(ctx.state.seen)) {
+		const keys = key.startsWith('o:') && Array.isArray(v) && left.get(v[8]);
+		if (keys) keys.delete(opencodeBucketKey(provider, v));
+	}
+	for (const [session, keys] of left) {
+		for (const key of keys) {
+			const b = ctx.state.buckets[key];
+			if (b) b.sessions = b.sessions.filter((s) => s !== session);
 		}
 	}
 }
@@ -3111,7 +3131,10 @@ async function readOpenCode(paths, ctx, provider) {
 		}
 		await readOpenCodeFiles(dir, ctx.cutoffMs, messages);
 	}
-	for (const m of messages.values()) countOpenCode(ctx, provider, m);
+	/** @type {Map<string, Set<string>>} */
+	const left = new Map();
+	for (const m of messages.values()) countOpenCode(ctx, provider, m, left);
+	dropLeftSessions(ctx, provider, left);
 }
 
 // ---------------------------------------------------------------------------
