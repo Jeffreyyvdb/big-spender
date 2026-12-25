@@ -42,7 +42,8 @@ the hash never equals another tool's plain hash of the same id. It is stored, ne
 
 To poll those windows, the collector reads other tools' login files. It opens them read-only and
 never writes or refreshes them. The one exception is the Antigravity CLI (`agy`): when it is installed,
-the collector runs `agy usage --json`, which uses and may refresh the CLI's own login:
+the collector runs `agy usage --json` when its last reading may be out of date (see
+[Polling usage endpoints](#polling-usage-endpoints)), which uses and may refresh the CLI's own login:
 
 | Read from                                                                                                        | What it uses                                                                                                                          |
 | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -455,12 +456,21 @@ account is polled once, through the first of its logins with a live token, so th
 two places is not asked twice and a second account is not missed. The collector opens the login
 files read-only, never refreshes them and sends each token only to its provider. An expired token
 is skipped with one warning until the agent runs again. Antigravity's lasts an hour, so without
-`agy` it is polled only in hours you use Antigravity; with `agy`, which renews its own login, every
-run reads it. The token files and keyring are polled for every account `agy` did not read: another
+`agy` it is polled only in hours you use Antigravity; `agy` renews its own login, so it can always
+read it. The token files and keyring are polled for every account `agy` did not read: another
 account, or the CLI's own when `agy` fails or does not name its account. A missing file means no
 poll, without a warning. On macOS, Claude Code keeps its login in the Keychain rather than in
 `.credentials.json`, and reading it from an hourly job would prompt, so Claude windows there come
 from the logs only and carry no account.
+
+Starting `agy` costs more than the rest of a run, so its last reading is kept while Antigravity is
+idle. `agy` runs again as soon as a conversation was written or a refusal was logged on this machine
+since that reading (or in the five minutes before it), when the reading differed from the one before
+it, when a login for another account appears, after a failed attempt, after `--reset`, and in any
+case when the reading is more than two and a half hours old. So it runs every hour while you use
+Antigravity and until two readings agree, and every third hour (8 times a day) when nothing happens.
+Use of the same account on another machine is therefore seen up to three hours late, instead of one,
+when it starts after a quiet spell; from then on `agy` runs every hour until the numbers stand still.
 
 Each reading is a peak for the same window record the logs feed. Windows are named `five_hour` and
 `seven_day`, plus one `seven_day_<model>` per model-specific weekly (`seven_day_fable`,
