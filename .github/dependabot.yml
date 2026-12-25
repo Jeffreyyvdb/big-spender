@@ -20,7 +20,6 @@ updates:
     commit-message:
       prefix: 'fix(deps)'
       prefix-development: 'chore(deps)'
-      include: 'scope'
     # Patch and minor bumps come in one PR per dependency type; majors stay separate.
     groups:
       production-deps:
@@ -43,7 +42,6 @@ updates:
       default-days: 5
     commit-message:
       prefix: 'chore(ci)'
-      include: 'scope'
     groups:
       github-actions:
         patterns:
