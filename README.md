@@ -466,10 +466,11 @@ same numbers `/usage` in Claude Code and Codex shows. A failed poll never fails 
 | Antigravity | `agy usage --json`, else `cloudcode-pa.googleapis.com` and `daily-cloudcode-pa.googleapis.com` | `agy` when installed (found on `PATH`, then in `~/.local/bin` and the usual mise and Homebrew dirs); otherwise `antigravity-oauth-token` in the Antigravity data dirs and every T3 Code Antigravity profile, and on Linux the system keyring (`secret-tool`), where the CLI keeps it |
 
 T3 Code's homes are read from its `settings.json` in `userdata` and `dev` under `~/.t3` and
-`$T3CODE_HOME`: an instance's home settings and any `CLAUDE_CONFIG_DIR` or `CODEX_HOME` variable it sets. Each
-account is polled once, through the first of its logins with a live token, so the same account in
-two places is not asked twice and a second account is not missed. The collector opens the login
-files read-only, never refreshes them and sends each token only to its provider. An expired token
+`$T3CODE_HOME`: an instance's home settings and any `CLAUDE_CONFIG_DIR` or `CODEX_HOME` variable
+it sets. Each account is polled once, through the first of its logins with a live token,
+so the same account in two places is not asked twice and a second account is not missed.
+The collector opens the login files read-only, never refreshes them and sends each token
+only to its provider. An expired token
 is skipped with one warning until the agent runs again. Antigravity's lasts an hour, so without
 `agy` it is polled only in hours you use Antigravity; `agy` renews its own login, so it can always
 read it. The token files and keyring are polled for every account `agy` did not read: another
