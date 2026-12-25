@@ -495,10 +495,11 @@ big-spender push laptop             # same review, then asks before sending
 
 It builds the snapshot and lists the model names it would publish. It stops if a name looks like a
 cloud resource id or gateway path (it contains `arn:` or `/`), such as a Bedrock inference-profile
-ARN with an account id in it. It asks before sending, sends exactly the JSON it showed, and takes
-the URL from `--url`, `BIG_SPENDER_INGEST_URL` or a prompt, and the token from
-`BIG_SPENDER_INGEST_TOKEN` or a hidden prompt. Neither is stored. Nothing is scheduled, so the
-server shows that device's usage as of its last push.
+ARN with an account id in it. The collector already cuts resource ids and gateway URLs to their last
+segment, for scheduled runs too, so this is a second check. It asks before sending, sends exactly
+the JSON it showed, and takes the URL from `--url`, `BIG_SPENDER_INGEST_URL` or a prompt, and the
+token from `BIG_SPENDER_INGEST_TOKEN` or a hidden prompt. Neither is stored. Nothing is scheduled,
+so the server shows that device's usage as of its last push.
 
 `--dry-run` writes the JSON that would be sent to `$TMPDIR/big-spender-snapshot-<device>.json`.
 
