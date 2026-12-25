@@ -33,17 +33,23 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            release/package-lock.json
 
       - run: npm ci
       - run: npm run check
       - run: npm test
       - run: npm run build
 
+      # semantic-release has its own install, so other installs do not carry its 443 packages.
+      - run: npm ci --prefix release
+
       # No NPM_TOKEN: @semantic-release/npm exchanges the job's OIDC token for a
       # short-lived publish token, which works once npmjs.com lists this workflow
       # as the package's trusted publisher. Provenance is attached automatically.
       # `npm publish` would run `prepublishOnly`, which repeats the build and tests this workflow already ran.
-      - run: npx semantic-release
+      - run: PATH="$PWD/release/node_modules/.bin:$PATH" semantic-release
         env:
           npm_config_ignore_scripts: 'true'
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
