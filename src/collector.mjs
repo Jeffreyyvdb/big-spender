@@ -6,7 +6,8 @@
 // to your big-spender server's ingest endpoint. Only numbers, model names, timestamps and the
 // device id leave the machine: no paths, prompts, session ids or branches.
 // With BIG_SPENDER_LOCAL_DIR set it posts nothing: it writes each snapshot to
-// <dir>/inbox/<device id>/<YYYY-MM-DD>.json.gz for `big-spender report` to merge.
+// <dir>/inbox/<device id>/<YYYY-MM-DD>.json.gz for `big-spender report` to merge
+// (<YYYY-MM-DD>-backfill.json.gz for a Cursor account's full history).
 // With BIG_SPENDER_CURSOR_API_KEY set it also reads the Cursor account's usage from Cursor's API
 // and delivers it as a second snapshot under the device id "cursor".
 //
@@ -4208,10 +4209,14 @@ async function postOnce(snapshot) {
 }
 
 // One file per device per UTC day, rewritten each run, so a day costs one small file. Renamed
-// into place because `big-spender report` may be reading the folder.
-async function writeInbox(snapshot) {
+// into place because `big-spender report` may be reading the folder. A backfill is sent only once,
+// so it gets a file that later runs leave alone; its name sorts, and so merges, before the day's.
+async function writeInbox(snapshot, backfill) {
 	const dir = join(delivery.dir, 'inbox', snapshot.deviceId);
-	const file = join(dir, `${snapshot.generatedAt.slice(0, 10)}.json.gz`);
+	const file = join(
+		dir,
+		`${snapshot.generatedAt.slice(0, 10)}${backfill ? '-backfill' : ''}.json.gz`
+	);
 	await mkdir(dir, { recursive: true });
 	const tmp = `${file}.${process.pid}.tmp`;
 	await writeFile(tmp, gzipSync(JSON.stringify(snapshot)));
@@ -4220,7 +4225,8 @@ async function writeInbox(snapshot) {
 	return 'stored';
 }
 
-const deliver = (snapshot) => (delivery.kind === 'local' ? writeInbox(snapshot) : post(snapshot));
+const deliver = (snapshot, backfill = false) =>
+	delivery.kind === 'local' ? writeInbox(snapshot, backfill) : post(snapshot);
 
 // ---------------------------------------------------------------------------
 
@@ -4325,7 +4331,7 @@ async function main() {
 		await deliver(device.snapshot);
 		if (cursorError) throw cursorError;
 		if (cursor) {
-			const result = await deliver(cursor.snapshot);
+			const result = await deliver(cursor.snapshot, backfill);
 			if (backfill && result === 'stored') {
 				(state.cursorBackfills ??= []).push(backfillId);
 				await saveState(state);

@@ -171,7 +171,8 @@ npx big-spender report
 ```
 
 The collector then writes each snapshot to `~/.local/share/big-spender/data/inbox/<device>/` instead
-of posting it: one gzipped file per UTC day, rewritten every hour. `big-spender report` merges those
+of posting it: one gzipped file per UTC day, rewritten every hour, plus one
+with a Cursor account's full history from its first run. `big-spender report` merges those
 files into `~/.local/share/big-spender/data/<device>.json`, the same per-device file a server keeps,
 so your history reaches back further than the collector's 90 days. It deletes the merged files
 except the newest of each device, writes `report.html` next to them and prints the cost of the last
