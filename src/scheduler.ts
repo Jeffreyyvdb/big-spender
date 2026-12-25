@@ -63,7 +63,7 @@ async function requireManager(ctl: Ctl) {
 		await ctl('systemctl', ['--user', 'show-environment']);
 	} catch {
 		throw new Error(
-			'cannot reach the systemd user manager (systemctl --user failed). Run this from a login session, or enable lingering with `loginctl enable-linger $USER`, then run install again. Nothing was changed.'
+			'cannot reach the systemd user manager (systemctl --user failed). Run this from a login session, or enable lingering with `loginctl enable-linger $USER`, then try again. Nothing was changed.'
 		);
 	}
 }
@@ -142,6 +142,7 @@ function systemd(paths: Paths, templatesDir: string, ctl: Ctl, xdg: Xdg): Schedu
 		},
 		hasUpdater: () => exists(join(paths.systemdDir, `${JOBS.updater.name}.timer`)),
 		async uninstall() {
+			await requireManager(ctl);
 			for (const { name } of Object.values(JOBS)) await remove(name);
 			await ctl('systemctl', [...user, 'daemon-reload']);
 		},

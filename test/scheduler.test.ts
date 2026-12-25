@@ -62,3 +62,21 @@ test('install checks for a systemd user manager first, changes nothing when ther
 		assert.deepEqual(calls, ['--user show-environment']);
 	});
 });
+
+test('uninstall without a systemd user manager fails and keeps the unit files', async () => {
+	await withSandbox(async (box) => {
+		const { ctl } = fakeCtl(() => true);
+		const { ctx, err } = harness(box, { ctl });
+		await mkdir(ctx.paths.systemdDir, { recursive: true });
+		for (const name of ['big-spender', 'big-spender-update']) {
+			await writeFile(join(ctx.paths.systemdDir, `${name}.service`), '[Service]\n');
+			await writeFile(join(ctx.paths.systemdDir, `${name}.timer`), '[Timer]\n');
+		}
+		const before = await tree(box.home);
+
+		assert.equal(await main(['uninstall'], ctx), 1);
+		assert.deepEqual(await tree(box.home), before);
+		assert.match(err.join('\n'), /loginctl enable-linger/);
+		assert.doesNotMatch(err.join('\n'), /install again/);
+	});
+});
