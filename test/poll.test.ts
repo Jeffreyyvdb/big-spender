@@ -1633,6 +1633,36 @@ test(
 	}
 );
 
+for (const [what, mode, code] of [
+	['is missing', undefined, 'ENOENT'],
+	['is not executable', 0o644, 'EACCES']
+] as const) {
+	test(
+		`a BIG_SPENDER_AGY file that ${what} is reported as such and the token login is polled`,
+		{ skip: process.platform === 'win32' },
+		async () => {
+			await withSandbox(async (box) => {
+				const binary = join(box.home, 'not-agy');
+				if (mode !== undefined) await writeFile(binary, '#!/bin/sh\n', { mode });
+				await writeT3AntigravityLogin(box, agLogin());
+				await withUsageApi(async (api, seen, url) => {
+					api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.8, NEXT_HOUR)] }] };
+					const res = await collect(box, url, { BIG_SPENDER_AGY: binary });
+					assert.equal(res.code, 0, res.stderr);
+					assert.ok(seen.length > 0);
+					assert.deepEqual(windows(res.snap, 'antigravity'), [
+						['five_hour_3p', iso(NEXT_HOUR), 20, false]
+					]);
+					assert.ok(
+						res.stderr.includes(`antigravity usage not polled: could not run agy (${code})`),
+						res.stderr
+					);
+				});
+			});
+		}
+	);
+}
+
 const NO_BUCKETS = { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{}] } } };
 
 for (const [what, opts, warning] of [

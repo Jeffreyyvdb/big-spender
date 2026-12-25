@@ -887,6 +887,9 @@ function agyLogin(binary) {
 			stdio: ['ignore', 'pipe', 'ignore']
 		});
 		if (res.status !== 0) {
+			if (res.error && res.error.code !== 'ETIMEDOUT') {
+				throw new Error(`could not run agy (${res.error.code})`);
+			}
 			throw new Error(
 				res.error || res.signal
 					? 'agy usage did not finish in time'
