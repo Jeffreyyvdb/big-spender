@@ -832,7 +832,12 @@ function antigravityKeyring() {
 const antigravityTokenFiles = () =>
 	[
 		...ANTIGRAVITY_ROOTS.map((root) => join(HOME, root)),
-		...envDirs('ANTIGRAVITY_DATA_DIR'),
+		...envDirs('ANTIGRAVITY_DATA_DIR').map((root) =>
+			// The conversations folder itself: the login is beside it. A data dir may have that name too.
+			basename(root) === 'conversations' && !isDir(join(root, 'conversations'))
+				? dirname(root)
+				: root
+		),
 		...[join(HOME, '.t3'), ...fromEnv('T3CODE_HOME')].flatMap(t3AntigravityProfiles)
 	].map((dir) => join(dir, ANTIGRAVITY_TOKEN_FILE));
 
