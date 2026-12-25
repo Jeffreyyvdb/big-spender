@@ -10,6 +10,23 @@ export type SnapshotStore = {
 	save(snapshot: UsageSnapshot): Promise<SaveResult>;
 };
 
+/** One device's stored snapshot, or why there is none. Throws when the file cannot be read. */
+async function readStored(dir: string, id: string): Promise<UsageSnapshot | 'missing' | 'invalid'> {
+	let text: string;
+	try {
+		text = await readFile(join(dir, `${id}.json`), 'utf8');
+	} catch (err) {
+		if ((err as { code?: string }).code === 'ENOENT') return 'missing';
+		throw err;
+	}
+	try {
+		const parsed = usageSnapshotSchema.safeParse(JSON.parse(text));
+		return parsed.success && parsed.data.deviceId === id ? parsed.data : 'invalid';
+	} catch {
+		return 'invalid';
+	}
+}
+
 async function loadFromDisk(dir: string): Promise<Map<string, UsageSnapshot>> {
 	const out = new Map<string, UsageSnapshot>();
 	let names: string[];
@@ -22,11 +39,10 @@ async function loadFromDisk(dir: string): Promise<Map<string, UsageSnapshot>> {
 		const id = name.replace(/\.json$/, '');
 		if (!name.endsWith('.json') || !DEVICE_ID.test(id)) continue;
 		try {
-			const parsed = usageSnapshotSchema.safeParse(
-				JSON.parse(await readFile(join(dir, name), 'utf8'))
-			);
-			if (parsed.success && parsed.data.deviceId === id) out.set(id, parsed.data);
-			else console.warn(`[big-spender] ignoring invalid snapshot file ${name}`);
+			const stored = await readStored(dir, id);
+			if (stored === 'invalid') {
+				console.warn(`[big-spender] ignoring invalid snapshot file ${name}`);
+			} else if (stored !== 'missing') out.set(id, stored);
 		} catch (err) {
 			console.warn(
 				`[big-spender] could not read ${name}:`,
@@ -56,7 +72,14 @@ export function fileStore(dir: string): SnapshotStore {
 
 	async function save(snap: UsageSnapshot): Promise<SaveResult> {
 		const all = await snapshots();
-		const current = all.get(snap.deviceId);
+		let current = all.get(snap.deviceId);
+		let invalid = false;
+		if (!current) {
+			// The load may have skipped a file that holds history, so look again before replacing it.
+			const stored = await readStored(root, snap.deviceId);
+			if (stored === 'invalid') invalid = true;
+			else if (stored !== 'missing') all.set(snap.deviceId, (current = stored));
+		}
 		if (current && Date.parse(current.generatedAt) > Date.parse(snap.generatedAt)) {
 			return 'stale';
 		}
@@ -76,6 +99,11 @@ export function fileStore(dir: string): SnapshotStore {
 		const file = join(root, `${snap.deviceId}.json`);
 		const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
 		await writeFile(tmp, JSON.stringify(snapshot));
+		if (invalid) {
+			const aside = `${file}.invalid-${Date.now()}`;
+			await rename(file, aside);
+			console.warn(`[big-spender] ${snap.deviceId}: moved the invalid snapshot file to ${aside}`);
+		}
 		await rename(tmp, file);
 
 		all.set(snap.deviceId, snapshot);
