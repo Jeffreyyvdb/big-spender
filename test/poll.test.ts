@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
-import { mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -1800,6 +1800,318 @@ for (const [what, opts, warning] of [
 		}
 	);
 }
+
+// agy is started only when its last reading may be out of date. Each run below is a real collector
+// run; `age` moves the stored reading, and nothing else, into the past.
+type AgyBox = {
+	box: Sandbox;
+	seen: Seen[];
+	api: Stub;
+	collectAgy: (extra?: Record<string, string>) => ReturnType<typeof collect>;
+	starts: () => Promise<number>;
+	usage: (remaining: number) => Promise<void>;
+	/** Extra shell lines for the fake, run on every start. */
+	also: (lines: string) => Promise<void>;
+	age: (hours: number) => Promise<void>;
+	state: () => Promise<any>;
+	setState: (change: (state: any) => void) => Promise<void>;
+	/** A run that reads and then an hour, so the next run may keep the reading. */
+	settle: () => Promise<void>;
+};
+
+const weeklyBody = (remaining: number) => ({
+	status: 'SUCCESS',
+	command: {
+		data: {
+			groups: [
+				{ buckets: [agyBucket('gemini-weekly', 'weekly', remaining, iso(NEXT_HOUR + 48 * HOUR))] }
+			]
+		}
+	}
+});
+
+async function withAgy(fn: (t: AgyBox) => Promise<void>) {
+	await withSandbox(async (box) => {
+		const bin = join(box.home, 'bin');
+		const also = join(box.home, 'agy-also.sh');
+		const count = join(box.home, 'agy-count');
+		const body = join(box.home, 'agy-usage.json');
+		const statePath = join(box.env.XDG_CACHE_HOME, 'big-spender', 'state.json');
+		await mkdir(bin, { recursive: true });
+		await writeFile(also, '');
+		await writeFile(count, '');
+		await writeFile(
+			join(bin, 'agy'),
+			`#!/bin/sh\necho x >> '${count}'\necho '${AGY_LOG_LINE}' > "$2"\n. '${also}'\ncat '${body}'\n`,
+			{ mode: 0o755 }
+		);
+		const usage = (remaining: number) => writeFile(body, JSON.stringify(weeklyBody(remaining)));
+		await usage(0.4);
+		await withUsageApi(async (api, seen, url) => {
+			const state = async () => JSON.parse(await readFile(statePath, 'utf8'));
+			const setState: AgyBox['setState'] = async (change) => {
+				const s = await state();
+				change(s);
+				await writeFile(statePath, JSON.stringify(s));
+			};
+			const age = (hours: number) => setState((s) => (s.agyReading.at -= hours * HOUR));
+			const collectAgy: AgyBox['collectAgy'] = async (extra) => {
+				const res = await collect(box, url, {
+					BIG_SPENDER_AGY: '',
+					PATH: `${bin}:/usr/bin:/bin`,
+					...extra
+				});
+				assert.equal(res.code, 0, res.stderr);
+				return res;
+			};
+			await fn({
+				box,
+				seen,
+				api,
+				collectAgy,
+				starts: async () => (await readFile(count, 'utf8')).length / 2,
+				usage,
+				also: (lines) => writeFile(also, lines + '\n'),
+				age,
+				state,
+				setState,
+				settle: async () => {
+					await collectAgy();
+					await age(1);
+				}
+			});
+		});
+	});
+}
+
+const agyTest = (name: string, fn: (t: AgyBox) => Promise<void>) =>
+	test(name, { skip: process.platform === 'win32' }, () => withAgy(fn));
+
+const conversations = (box: Sandbox) =>
+	join(box.home, '.gemini', 'antigravity-cli', 'conversations');
+
+/** A file as Antigravity would leave it, last written `hoursAgo`. */
+async function touchFile(path: string, hoursAgo: number, text = 'x') {
+	await mkdir(join(path, '..'), { recursive: true });
+	await writeFile(path, text);
+	const at = new Date(Date.now() - hoursAgo * HOUR);
+	await utimes(path, at, at);
+}
+
+agyTest('an idle machine keeps the agy reading and still sends it', async (t) => {
+	const first = await t.collectAgy();
+	assert.equal(await t.starts(), 1);
+	assert.match(first.stderr, /polled antigravity usage/);
+	await touchFile(join(conversations(t.box), 'old.db'), 24);
+	for (const hours of [1, 1]) {
+		await t.age(hours);
+		const kept = await t.collectAgy();
+		assert.equal(await t.starts(), 1);
+		assert.deepEqual(kept.snap.limits, first.snap.limits);
+		assert.equal(warnings(kept.stderr), 0, kept.stderr);
+		assert.doesNotMatch(kept.stderr, /polled antigravity/);
+		assert.match(kept.stderr, /antigravity usage was read at .* UTC and Antigravity was not used/);
+	}
+	assert.deepEqual(t.seen, []);
+	await noTrace(t.box, first);
+	await t.age(1);
+	await t.collectAgy();
+	assert.equal(await t.starts(), 2, 'a reading three hours old is taken again');
+});
+
+for (const [minutes, starts] of [
+	[60, 2],
+	[90, 1],
+	// The reset on file can be up to two minutes early, and one that has passed needs no reading.
+	[-1, 2],
+	[-10, 1]
+]) {
+	agyTest(
+		`${starts === 2 ? 'starts' : 'does not start'} agy ${minutes} minutes before a reset`,
+		async (t) => {
+			await t.settle();
+			await t.setState((s) => {
+				const [w] = Object.values(s.limits) as Win[];
+				s.limits.x = {
+					...w,
+					window: 'five_hour_gemini',
+					resetsAt: iso(Date.now() + minutes * 60_000)
+				};
+				// Another account's windows are not agy's to read.
+				s.limits.y = { ...s.limits.x, account: 'another', resetsAt: iso(Date.now() + 30 * 60_000) };
+			});
+			await t.collectAgy();
+			assert.equal(await t.starts(), starts);
+		}
+	);
+}
+
+for (const [name, file] of [
+	['database', 'a.db'],
+	['write-ahead log', 'a.db-wal'],
+	['older .pb conversation', 'nested/a.pb']
+]) {
+	agyTest(`a ${name} written since the reading starts agy`, async (t) => {
+		await touchFile(join(conversations(t.box), 'a.db'), 24);
+		await t.settle();
+		await touchFile(join(conversations(t.box), file), 0.5);
+		await t.usage(0);
+		const res = await t.collectAgy();
+		assert.equal(await t.starts(), 2);
+		assert.equal(windows(res.snap, 'antigravity')[0][2], 100);
+	});
+}
+
+agyTest('use in the minutes before the reading counts as after it', async (t) => {
+	await t.settle();
+	await touchFile(join(conversations(t.box), 'a.db'), 1 + 3 / 60);
+	await t.collectAgy();
+	assert.equal(await t.starts(), 2);
+});
+
+agyTest('use in a T3 profile or ANTIGRAVITY_DATA_DIR starts agy', async (t) => {
+	await t.settle();
+	await touchFile(join(agProfileDir(t.box), 'conversations', 'a.db'), 0.5);
+	await t.collectAgy();
+	assert.equal(await t.starts(), 2);
+	await t.settle();
+	await touchFile(join(agProfileDir(t.box), 'conversations', 'a.db'), 24);
+	const starts = await t.starts();
+	const dir = join(t.box.home, 'elsewhere');
+	await touchFile(join(dir, 'conversations', 'a.db'), 0.5);
+	await t.collectAgy();
+	assert.equal(await t.starts(), starts);
+	await t.collectAgy({ ANTIGRAVITY_DATA_DIR: dir });
+	assert.equal(await t.starts(), starts + 1);
+});
+
+agyTest('files agy writes itself, and an empty write-ahead log, are not use', async (t) => {
+	const dir = join(t.box.home, '.gemini', 'antigravity-cli');
+	const wal = join(conversations(t.box), 'a.db-wal');
+	await mkdir(join(dir, 'log'), { recursive: true });
+	await mkdir(conversations(t.box), { recursive: true });
+	await t.also(
+		[
+			`echo '{}' > '${dir}/cache.json'`,
+			`echo '{}' > '${dir}/settings.json'`,
+			`echo 'I1125 16:01:35.642032 1 a.go:1] started' > '${dir}/log/cli-20261125_160048-1.log'`,
+			`echo x > '${conversations(t.box)}/a.db-shm'`,
+			`: > '${wal}'`
+		].join('\n')
+	);
+	await t.settle();
+	await t.collectAgy();
+	assert.equal(await t.starts(), 1);
+});
+
+agyTest('a refusal logged after a kept reading starts agy and joins its window', async (t) => {
+	await t.settle();
+	await t.collectAgy(AG_TZ);
+	assert.equal(await t.starts(), 1);
+	const refusedAt = Date.now() - 10 * 60_000;
+	const minutes = Math.round((NEXT_HOUR + 48 * HOUR - refusedAt) / 60_000);
+	await writeAgLog(
+		join(t.box.home, '.gemini', 'antigravity-cli', 'log'),
+		`cli-${agStamp(refusedAt - 60_000)}.log`,
+		agRefusalLines(refusedAt, `${Math.floor(minutes / 60)}h${minutes % 60}m0s`)
+	);
+	const res = await t.collectAgy(AG_TZ);
+	assert.equal(await t.starts(), 2);
+	assert.equal(windows(res.snap, 'antigravity')[0][2], 100);
+	assert.ok(windows(res.snap, 'antigravity')[0][3]);
+});
+
+agyTest('a failed agy is not a reading and is tried again every run', async (t) => {
+	await t.settle();
+	await touchFile(join(conversations(t.box), 'a.db'), 0.5);
+	await t.also('exit 1');
+	for (const starts of [2, 3]) {
+		const res = await t.collectAgy();
+		assert.equal(await t.starts(), starts);
+		assert.equal(warnings(res.stderr), 1, res.stderr);
+		await touchFile(join(conversations(t.box), 'a.db'), 24);
+	}
+	await t.also('');
+	await t.usage(0.1);
+	const res = await t.collectAgy();
+	assert.equal(await t.starts(), 4);
+	assert.equal(windows(res.snap, 'antigravity')[0][2], 90);
+});
+
+agyTest(
+	"a kept reading leaves the CLI's own expired token alone and polls other accounts",
+	async (t) => {
+		await writeT3AntigravityLogin(t.box, agLogin({ expiry: iso(Date.now() - HOUR) }));
+		await writeT3AntigravityLogin(t.box, agLogin().replace('Someone@', 'other@'), 'p2');
+		t.api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.8, NEXT_HOUR)] }] };
+		await t.settle();
+		t.api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.5, NEXT_HOUR)] }] };
+		t.seen.length = 0;
+		const res = await t.collectAgy();
+		assert.equal(await t.starts(), 1);
+		assert.equal(t.seen.length, 2);
+		assert.equal(warnings(res.stderr), 0, res.stderr);
+		assert.deepEqual(
+			windows(res.snap, 'antigravity').map(([window, , percent]) => [window, percent]),
+			[
+				['five_hour_3p', 50],
+				['seven_day_gemini', 60]
+			]
+		);
+		assert.equal(accountsOf(res.snap, 'antigravity').size, 2);
+	}
+);
+
+agyTest('signing in to another account starts agy', async (t) => {
+	await writeT3AntigravityLogin(t.box, agLogin({ expiry: iso(Date.now() - HOUR) }));
+	await t.settle();
+	const other = agLogin({ expiry: iso(Date.now() - HOUR) }).replace('Someone@', 'other@');
+	await writeT3AntigravityLogin(t.box, other);
+	await t.also(`echo 'applyAuthResult: email=other@Example.com, x' > "$2"`);
+	const res = await t.collectAgy();
+	assert.equal(await t.starts(), 2);
+	assert.equal(warnings(res.stderr), 0, res.stderr);
+	assert.equal(accountsOf(res.snap, 'antigravity').size, 2);
+});
+
+for (const [name, change] of [
+	['a clock that went back', (s) => (s.agyReading.at = Date.now() + HOUR)],
+	['state from before readings were kept', (s) => delete s.agyReading],
+	['a damaged reading', (s) => (s.agyReading = 'x')],
+	['a reading without its time', (s) => delete s.agyReading.at],
+	['a reading with a damaged time', (s) => (s.agyReading.at = 'soon')],
+	['a reading without its account', (s) => delete s.agyReading.account],
+	['a reading without its accounts', (s) => delete s.agyReading.accounts]
+] as [string, (s: any) => void][]) {
+	agyTest(`${name} starts agy`, async (t) => {
+		await t.settle();
+		await t.setState(change);
+		await t.collectAgy();
+		assert.equal(await t.starts(), 2);
+	});
+}
+
+agyTest('--reset, another binary and another account key start agy', async (t) => {
+	await t.settle();
+	await t.collectAgy({ BIG_SPENDER_INGEST_TOKEN: 'another-token-for-tests' });
+	assert.equal(await t.starts(), 2);
+	await t.settle();
+	let starts = await t.starts();
+	await symlink(join(t.box.home, 'bin', 'agy'), join(t.box.home, 'agy-link'));
+	await t.collectAgy({ BIG_SPENDER_AGY: join(t.box.home, 'agy-link') });
+	assert.equal(await t.starts(), starts + 1);
+	await t.settle();
+	starts = await t.starts();
+	const reset = await run(COLLECTOR, ['--dry-run', '--reset'], {
+		...t.box.env,
+		BIG_SPENDER_DEVICE_ID: 'laptop',
+		BIG_SPENDER_INGEST_TOKEN: INGEST_TOKEN,
+		BIG_SPENDER_AGY: '',
+		PATH: `${join(t.box.home, 'bin')}:/usr/bin:/bin`
+	});
+	assert.equal(reset.code, 0, reset.stderr);
+	assert.equal(await t.starts(), starts + 1);
+});
 
 test('an Antigravity window that ended seconds ago still records its peak', async () => {
 	await withSandbox(async (box) => {

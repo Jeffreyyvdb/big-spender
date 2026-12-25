@@ -190,7 +190,10 @@ async function acquireLock() {
  * output]: the running totals already counted; see readVibe.
  * cursorKept holds the closed days of the last Cursor read; see keepCursor.
  * @typedef {{ id: string, fullAt: number, readAt: number, days: Record<string, number>, buckets: Record<string, Bucket>, sum?: string }} CursorKept
- * @typedef {{ version: number, files: Record<string, FileState>, seen: Record<string, Seen>, buckets: Record<string, Bucket>, limits?: Record<string, Limit>, fixes?: string[], rescan?: string[], cursorBackfills?: string[], cursorKept?: CursorKept, vibe?: Record<string, number[]> }} State
+ * agyReading is the last reading `agy usage` gave: when (ms), of which account (hashed), the
+ * accounts signed in then, and a keyed hash of the binary's path.
+ * @typedef {{ source: string, at: number, account: string, accounts: string[] }} AgyReading
+ * @typedef {{ version: number, files: Record<string, FileState>, seen: Record<string, Seen>, buckets: Record<string, Bucket>, limits?: Record<string, Limit>, fixes?: string[], rescan?: string[], cursorBackfills?: string[], cursorKept?: CursorKept, vibe?: Record<string, number[]>, agyReading?: AgyReading }} State
  * cursorBackfills holds a hash of each ingest URL and Cursor API key pair whose server stored the
  * account's full history. Hashed, because an ingest URL can carry a credential.
  */
@@ -964,18 +967,122 @@ function antigravityWindows(bodies, nowMs) {
 const ANTIGRAVITY_USER_AGENT = `antigravity/hub/2.24.0 (aidev_client; os_type=${process.platform}; arch=${process.arch})`;
 const ANTIGRAVITY_QUOTA = 'v1internal:retrieveUserQuotaSummary';
 
-const agyLogins = () => {
+// Starting agy costs far more than the rest of a run, so its last reading is kept while it can't
+// have changed; see antigravityGroups. A reading older than this is always taken again, for use of
+// the account on another machine, which leaves no trace here. With an hourly timer this means every
+// third run, so a 5-hour window opened elsewhere is on file well before its last hour.
+const AGY_MAX_AGE_MS = 2.5 * HOUR_MS;
+// The longest time to the next run: the timer is hourly with up to five minutes of delay, plus some
+// slack. A window that resets sooner gets its last reading now, so its peak is never an old one.
+const NEXT_RUN_MS = 70 * MINUTE_MS;
+// Use this shortly before a reading counts as after it: the quota may not have included it yet.
+const AGY_SETTLE_MS = 5 * MINUTE_MS;
+
+const AG_CONVERSATION = /\.(?:db|db-wal|pb)$/;
+
+/**
+ * Whether Antigravity left a trace of use at or after sinceMs: a conversation written to, or a
+ * server log written to that holds a refusal. Its other files don't count, since `agy usage`
+ * itself writes a log, a cache and its login. Nor does an empty -wal, which reading a database
+ * can leave behind.
+ */
+async function antigravityUsedSince(sinceMs) {
+	const { paths, envPaths } = SOURCES.antigravity;
+	const dirs = [...paths, ...envPaths()];
+	const written = async (path) => {
+		const st = await stat(path).catch(() => null);
+		return st !== null && st.size > 0 && st.mtimeMs >= sinceMs;
+	};
+	for (const dir of new Set(dirs)) {
+		for await (const path of walk(dir, (name) => AG_CONVERSATION.test(name))) {
+			if (await written(path)) return true;
+		}
+	}
+	for (const dir of new Set(agLogDirs(dirs))) {
+		for await (const path of walk(dir, (name) => AG_SERVER_LOG.test(name))) {
+			if (!(await written(path))) continue;
+			let refused = false;
+			await readLinesFrom(path, 0, (line) => {
+				refused ||= AG_EXHAUSTED.test(line);
+			}).catch(() => {
+				refused = true;
+			});
+			if (refused) return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Antigravity's logins by account, starting agy only when needed. Its last reading is kept, as a
+ * login marked `kept` that is not polled, when all of this holds:
+ * - it is of the same binary and account key, and younger than AGY_MAX_AGE_MS;
+ * - no window on file of its account resets before the next run;
+ * - Antigravity was not used on this machine since;
+ * - no login file or keyring entry names an account that was not there then, as after signing in
+ *   to another one.
+ */
+async function antigravityGroups(state, key, nowMs) {
+	const provider = 'antigravity';
+	const tokenLogins = LIMIT_POLLERS.antigravity.logins();
 	const binary = agyBinary();
-	return binary ? [{ source: binary, load: () => agyLogin(binary) }] : [];
-};
+	if (!binary) return loginsByAccount(provider, tokenLogins, key);
+	const agy = (load) => [{ source: binary, load }, ...tokenLogins];
+	// Keyed, so that a changed key, which changes every account hash, also ends the reading.
+	const source = accountHash('agy-binary', binary, key);
+	const last = isObject(state.agyReading) ? state.agyReading : {};
+	const age = nowMs - last.at;
+	if (
+		last.source === source &&
+		typeof last.account === 'string' &&
+		Array.isArray(last.accounts) &&
+		Number.isFinite(last.at) &&
+		age >= 0 &&
+		age < AGY_MAX_AGE_MS &&
+		!Object.values(state.limits ?? {}).some((l) => {
+			const left = Date.parse(l.resetsAt) - nowMs;
+			return (
+				l.provider === provider &&
+				l.account === last.account &&
+				left > -RESET_SLACK_MS &&
+				left <= NEXT_RUN_MS
+			);
+		}) &&
+		!(await antigravityUsedSince(last.at - AGY_SETTLE_MS))
+	) {
+		const kept = { accountHash: last.account, kept: true };
+		const groups = loginsByAccount(
+			provider,
+			agy(() => kept),
+			key
+		);
+		if (groups.every(([l]) => !l.account || last.accounts.includes(l.account))) {
+			const at = new Date(last.at).toISOString().slice(0, 16).replace('T', ' ');
+			log(`antigravity usage was read at ${at} UTC and Antigravity was not used since`);
+			return groups;
+		}
+	}
+	// Gone until agy answers, so after a failure the next run tries it again.
+	delete state.agyReading;
+	const groups = loginsByAccount(
+		provider,
+		agy(() => agyLogin(binary)),
+		key
+	);
+	const accounts = groups.flatMap(([l]) => l.account ?? []);
+	const read = groups.flat().find((l) => l.read);
+	// The time is that of the run's start, so use during the run counts as after the reading.
+	if (read) state.agyReading = { source, at: nowMs, account: read.account, accounts };
+	return groups;
+}
 
 /**
  * One entry per provider. logins() lists every login on this machine as { source, load }, where
  * load() returns { creds, account? } or nothing when there is no login there. A login may carry
- * read(nowMs) instead of creds, for a source that answers with windows directly. The same account
- * is polled once, through the first of its logins that works. headers() returns the request
- * headers, or a string saying why the login is skipped. windows() reads the answers of the
- * endpoints that replied, in endpoint order.
+ * read(nowMs) instead of creds, for a source that answers with windows directly: that is agy, which
+ * antigravityGroups puts before these logins. The same account is polled once, through the first of
+ * its logins that works. headers() returns the request headers, or a string saying why the login is
+ * skipped. windows() reads the answers of the endpoints that replied, in endpoint order.
  */
 const LIMIT_POLLERS = {
 	claude: {
@@ -1042,7 +1149,6 @@ const LIMIT_POLLERS = {
 	},
 	antigravity: {
 		logins: () => [
-			...agyLogins(),
 			...antigravityTokenFiles().map((path) => ({
 				source: path,
 				load: () => {
@@ -1170,10 +1276,10 @@ const accountHash = (provider, account, accountKey) =>
 		.digest('base64url')
 		.slice(0, 16);
 
-function loginsByAccount(provider, poller, accountKey) {
+function loginsByAccount(provider, logins, accountKey) {
 	const groups = new Map();
 	const sources = new Set();
-	for (const { source, load } of poller.logins()) {
+	for (const { source, load } of logins) {
 		const path = realPath(source);
 		if (sources.has(path)) continue;
 		sources.add(path);
@@ -1184,7 +1290,9 @@ function loginsByAccount(provider, poller, accountKey) {
 			login = { error: err };
 		}
 		if (!login) continue;
-		const account = login.account ? accountHash(provider, login.account, accountKey) : undefined;
+		const account =
+			login.accountHash ??
+			(login.account ? accountHash(provider, login.account, accountKey) : undefined);
 		const key = account ?? `login:${path}`;
 		groups.set(key, [...(groups.get(key) ?? []), { ...login, account }]);
 	}
@@ -1209,8 +1317,12 @@ async function pollLimits(state, nowMs) {
 		return polled;
 	}
 	for (const [provider, poller] of Object.entries(LIMIT_POLLERS)) {
-		const groups = loginsByAccount(provider, poller, key);
+		const groups =
+			provider === 'antigravity'
+				? await antigravityGroups(state, key, nowMs)
+				: loginsByAccount(provider, poller.logins(), key);
 		for (const logins of groups) {
+			if (logins[0].kept) continue;
 			const { account } = logins[0];
 			const label = groups.length > 1 && account ? ` (account ${account.slice(0, 6)})` : '';
 			let error;
@@ -1248,6 +1360,8 @@ async function pollLimits(state, nowMs) {
 					error = undefined;
 					break;
 				} catch (err) {
+					// An answer that could not be used is no reading either.
+					if (login.read) delete state.agyReading;
 					error ??= err;
 				}
 			}
