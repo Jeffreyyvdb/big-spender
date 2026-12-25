@@ -132,7 +132,8 @@ function resolveDelivery() {
 const accountKeyName = () => (setting('LOCAL_DIR').trim() ? 'ACCOUNT_KEY' : 'INGEST_TOKEN');
 const accountKey = () => setting(accountKeyName()).trim();
 
-// KEY=value lines (optionally quoted). Variables already set in the environment win.
+// KEY=value lines (optionally quoted). The last line of a repeated key wins, as in install and
+// systemd. Variables already set in the environment win over the file.
 function loadEnvFile() {
 	let text;
 	try {
@@ -144,11 +145,12 @@ function loadEnvFile() {
 	} catch {
 		return;
 	}
+	const vars = {};
 	for (const raw of text.split('\n')) {
 		const m = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$/.exec(raw);
-		if (!m || process.env[m[1]] !== undefined) continue;
-		process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+		if (m) vars[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
 	}
+	for (const [name, value] of Object.entries(vars)) process.env[name] ??= value;
 }
 
 // Hourly timers and RunAtLoad can overlap; only one run may touch the state file.

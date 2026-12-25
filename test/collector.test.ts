@@ -79,6 +79,45 @@ test('a legacy env file still posts to a server', async () => {
 	});
 });
 
+test('the last line of a repeated env file key wins, and the environment wins over the file', async () => {
+	await withSandbox(async ({ env }) => {
+		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
+		const sent: (string | undefined)[] = [];
+		const server = createServer((req, res) => {
+			sent.push(req.headers.authorization);
+			req.resume();
+			req.on('end', () => res.end('{"result":"stored"}'));
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		try {
+			const configDir = join(env.XDG_CONFIG_HOME, 'big-spender');
+			await mkdir(configDir, { recursive: true });
+			const tokenSent = async (tokens: string[], extra: Record<string, string> = {}) => {
+				const lines = [
+					'BIG_SPENDER_DEVICE_ID=laptop',
+					`BIG_SPENDER_INGEST_URL=http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+					...tokens.map((token) => `BIG_SPENDER_INGEST_TOKEN=${token}`),
+					''
+				];
+				await writeFile(join(configDir, 'env'), lines.join('\n'), { mode: 0o600 });
+				const res = await run(COLLECTOR, [], { ...env, BIG_SPENDER_POLL_LIMITS: 'off', ...extra });
+				assert.equal(res.code, 0, res.stderr);
+				return sent.pop();
+			};
+
+			assert.equal(await tokenSent(['', 'filled']), 'Bearer filled');
+			assert.equal(await tokenSent(['old', 'new']), 'Bearer new');
+			assert.equal(
+				await tokenSent(['old', 'new'], { BIG_SPENDER_INGEST_TOKEN: 'from-env' }),
+				'Bearer from-env'
+			);
+		} finally {
+			server.closeAllConnections();
+			await new Promise((resolve) => server.close(resolve));
+		}
+	});
+});
+
 test('a real device id is required to post', async () => {
 	await withSandbox(async ({ env }) => {
 		await seedPricing(join(env.XDG_CACHE_HOME, 'big-spender'));
