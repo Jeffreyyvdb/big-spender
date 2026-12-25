@@ -17,7 +17,9 @@ const minuteOf = (iso: string) => Math.floor(Date.parse(iso) / MINUTE_MS) * MINU
 // Reports of one window can put its reset seconds apart, across a minute boundary.
 const RESET_SLACK_MS = 2 * MINUTE_MS;
 
-type Tagged = { window: LimitWindow; deviceId?: string };
+type Report = { window: LimitWindow; deviceId?: string };
+/** A report with its reset rounded down to the minute, also as ms so grouping never parses dates. */
+type Tagged = Report & { resetMs: number };
 
 /**
  * Groups reports into window instances. Each account's reports of one provider and window whose
@@ -27,32 +29,42 @@ type Tagged = { window: LimitWindow; deviceId?: string };
  * reset is nearest within RESET_SLACK_MS (ties go to the first account in sort order), so it is never counted as a second instance; the rest group
  * among themselves.
  */
-function groupWindows(items: Tagged[]): Tagged[][] {
+function groupWindows(items: Report[]): Tagged[][] {
 	const byWindow = new Map<string, Tagged[]>();
 	for (const { window: w, deviceId } of items) {
+		const resetMs = minuteOf(w.resetsAt);
 		const item = {
-			window: { ...w, resetsAt: new Date(minuteOf(w.resetsAt)).toISOString() },
-			deviceId
+			window: { ...w, resetsAt: new Date(resetMs).toISOString() },
+			deviceId,
+			resetMs
 		};
 		const key = `${w.provider}|${w.window}`;
-		byWindow.set(key, [...(byWindow.get(key) ?? []), item]);
+		const list = byWindow.get(key);
+		if (list) list.push(item);
+		else byWindow.set(key, [item]);
 	}
 	const groups: Tagged[][] = [];
 	for (const list of byWindow.values()) {
 		const accounted = clusterByReset(list.filter((m) => m.window.account));
 		// Distances are to accounted reports only, so attaching one record never moves the next.
 		const attached = accounted.map((group) => [...group]);
+		// The reset each group keeps, so merging the result again attaches a record the same way.
+		// Accounts can share one; the first in sort order wins it.
+		const groupAt = new Map<number, number>();
+		for (const [i, [first]] of accounted.entries()) {
+			if (!groupAt.has(first.resetMs)) groupAt.set(first.resetMs, i);
+		}
 		const loose: Tagged[] = [];
 		for (const item of list.filter((m) => !m.window.account)) {
-			const ms = resetMs(item);
-			let best = -1;
-			let bestGap = Infinity;
-			for (const [i, group] of accounted.entries()) {
-				// To the reset the group keeps, so merging the result again attaches it the same way.
-				const gap = Math.abs(resetMs(group[0]) - ms);
-				if (gap < bestGap) [best, bestGap] = [i, gap];
+			// Resets are whole minutes, so trying each minute of slack, nearest first, finds them all.
+			let best = Infinity;
+			for (let gap = 0; gap <= RESET_SLACK_MS && best === Infinity; gap += MINUTE_MS) {
+				best = Math.min(
+					groupAt.get(item.resetMs - gap) ?? Infinity,
+					groupAt.get(item.resetMs + gap) ?? Infinity
+				);
 			}
-			if (best !== -1 && bestGap <= RESET_SLACK_MS) attached[best].push(item);
+			if (best !== Infinity) attached[best].push(item);
 			else loose.push(item);
 		}
 		groups.push(...attached, ...clusterByReset(loose));
@@ -60,17 +72,15 @@ function groupWindows(items: Tagged[]): Tagged[][] {
 	// The first member carries the group's reset: its earliest accounted report when it has one,
 	// so a window without an account never moves the reset of the account it joined.
 	const rank = (m: Tagged) => (m.window.account ? 0 : 1);
-	for (const group of groups) group.sort((a, b) => rank(a) - rank(b) || resetMs(a) - resetMs(b));
+	for (const group of groups) group.sort((a, b) => rank(a) - rank(b) || a.resetMs - b.resetMs);
 	return groups;
 }
-
-const resetMs = (m: Tagged) => Date.parse(m.window.resetsAt);
 
 /** Same account (or none), resets within RESET_SLACK_MS of the group's earliest. */
 function clusterByReset(items: Tagged[]): Tagged[][] {
 	const sorted = [...items].sort(
 		(a, b) =>
-			(a.window.account ?? '').localeCompare(b.window.account ?? '') || resetMs(a) - resetMs(b)
+			(a.window.account ?? '').localeCompare(b.window.account ?? '') || a.resetMs - b.resetMs
 	);
 	const clusters: Tagged[][] = [];
 	for (const item of sorted) {
@@ -78,7 +88,7 @@ function clusterByReset(items: Tagged[]): Tagged[][] {
 		if (
 			cluster &&
 			cluster[0].window.account === item.window.account &&
-			resetMs(item) - resetMs(cluster[0]) <= RESET_SLACK_MS
+			item.resetMs - cluster[0].resetMs <= RESET_SLACK_MS
 		) {
 			cluster.push(item);
 		} else {
@@ -272,7 +282,9 @@ export function summarizeLimits(snapshots: UsageSnapshot[], now: number): Limits
 			// Never used: older collectors stored an idle window's placeholder from every poll.
 			if (w.peakPercent === 0 && !w.hitAt) continue;
 			if (anchor(w) < from || anchor(w) >= to) continue;
-			byWindow.set(w.window, [...(byWindow.get(w.window) ?? []), w]);
+			const list = byWindow.get(w.window);
+			if (list) list.push(w);
+			else byWindow.set(w.window, [w]);
 		}
 		const summaries = [...byWindow]
 			.sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
