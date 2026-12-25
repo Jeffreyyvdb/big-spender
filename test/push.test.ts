@@ -510,3 +510,36 @@ test('the account hash is keyed with the very token push sends, whichever source
 		});
 	});
 });
+
+test('push from a local-mode machine sends the limits without accounts keyed by the local key', async () => {
+	await withSandbox(async (box) => {
+		await seedPricing(join(box.env.XDG_CACHE_HOME, 'big-spender'));
+		await writeClaudeLog(box, 'claude-test-model');
+		await writeAntigravityLogin(box);
+		const envFile = join(box.home, 'custom.env');
+		await writeFile(
+			envFile,
+			`BIG_SPENDER_LOCAL_DIR=${join(box.home, 'data')}\nBIG_SPENDER_ACCOUNT_KEY=local-key\n`,
+			{ mode: 0o600 }
+		);
+		await withQuotaAndIngest(async (base, bodies) => {
+			const { ctx, err } = harness(box, {
+				answers: ['y'],
+				env: {
+					BIG_SPENDER_ENV_FILE: envFile,
+					BIG_SPENDER_INGEST_TOKEN: 'tok',
+					BIG_SPENDER_ANTIGRAVITY_DAILY_URL: `${base}/quota`,
+					BIG_SPENDER_ANTIGRAVITY_USAGE_URL: `${base}/quota`
+				}
+			});
+			assert.equal(await main(['push', 'laptop', '--url', `${base}/ingest`], ctx), 0);
+			assert.equal(bodies.length, 1);
+			assert.equal(bodies[0].limits?.length, 1);
+			assert.deepEqual(
+				bodies[0].limits?.filter((w) => 'account' in w),
+				[]
+			);
+			assert.match(err.join('\n'), /warning: .*sending limits without accounts/);
+		});
+	});
+});

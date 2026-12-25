@@ -96,17 +96,22 @@ export async function push(args: string[], ctx: Context): Promise<number> {
 		throw new UsageError(`the device id "${CURSOR_DEVICE_ID}" is reserved for Cursor usage`);
 	}
 
-	// The collector keys each account hash with the ingest token. It is handed the token push would
-	// send without asking, so both agree on it whichever variable or file names it.
+	// The collector keys each account hash with the ingest token, or in local mode with this
+	// machine's account key. It is handed the token push would send without asking, so both agree
+	// on it whichever variable or file names it.
 	const saved = parseEnv(await readFile(ctx.paths.collectorEnvFile, 'utf8').catch(() => ''));
-	const keyedWith = (setting(ctx.env, 'INGEST_TOKEN') || setting(saved, 'INGEST_TOKEN')).trim();
+	const knownToken = (setting(ctx.env, 'INGEST_TOKEN') || setting(saved, 'INGEST_TOKEN')).trim();
+	const collectorEnv = { ...saved, ...ctx.env };
+	const keyedWith = setting(collectorEnv, 'LOCAL_DIR').trim()
+		? setting(collectorEnv, 'ACCOUNT_KEY').trim()
+		: knownToken;
 	const built = await runCollector(
 		ctx,
 		{
 			BIG_SPENDER_DEVICE_ID: deviceId,
 			BIG_SPENDER_CURSOR_API_KEY: '',
-			BIG_SPENDER_INGEST_TOKEN: keyedWith,
-			USAGE_INGEST_TOKEN: keyedWith
+			BIG_SPENDER_INGEST_TOKEN: knownToken,
+			USAGE_INGEST_TOKEN: knownToken
 		},
 		['--dry-run']
 	);
@@ -163,7 +168,8 @@ export async function push(args: string[], ctx: Context): Promise<number> {
 	// bug and must not silently drop the windows.
 	let sending = snapshot;
 	let sent = body;
-	// A token typed at the prompt is another server's, which could not match those hashes.
+	// A token typed at the prompt is another server's, and a local account key is no server's: no
+	// server could match those hashes with the ones other machines send it.
 	if (token !== keyedWith && sending.limits?.some((w) => 'account' in w)) {
 		ctx.err(
 			'warning: this token differs from the one that keyed the account hashes; sending limits without accounts'
