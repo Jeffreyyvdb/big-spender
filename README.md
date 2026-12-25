@@ -465,8 +465,8 @@ same numbers `/usage` in Claude Code and Codex shows. A failed poll never fails 
 | Codex       | `chatgpt.com`                                                                                  | `auth.json` in `~/.codex`, `$CODEX_HOME` and every T3 Code Codex instance's home and shadow home                                                                                                                                                                                     |
 | Antigravity | `agy usage --json`, else `cloudcode-pa.googleapis.com` and `daily-cloudcode-pa.googleapis.com` | `agy` when installed (found on `PATH`, then in `~/.local/bin` and the usual mise and Homebrew dirs); otherwise `antigravity-oauth-token` in the Antigravity data dirs and every T3 Code Antigravity profile, and on Linux the system keyring (`secret-tool`), where the CLI keeps it |
 
-T3 Code's homes are read from its `settings.json` (`~/.t3/userdata`, or `$T3CODE_HOME`): an
-instance's home settings and any `CLAUDE_CONFIG_DIR` or `CODEX_HOME` variable it sets. Each
+T3 Code's homes are read from its `settings.json` in `userdata` and `dev` under `~/.t3` and
+`$T3CODE_HOME`: an instance's home settings and any `CLAUDE_CONFIG_DIR` or `CODEX_HOME` variable it sets. Each
 account is polled once, through the first of its logins with a live token, so the same account in
 two places is not asked twice and a second account is not missed. The collector opens the login
 files read-only, never refreshes them and sends each token only to its provider. An expired token
