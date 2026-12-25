@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { createBigSpender } from '../src/server/index.ts';
@@ -357,6 +357,46 @@ test('invalid files on disk are ignored with a warning', async (t) => {
 		const s = (await setup(dir).summary(NOW)).ranges['7d'];
 		assert.equal(s.totalCost, 4);
 		assert.equal(warn.mock.callCount(), 3);
+	});
+});
+
+test('a save moves an invalid stored file aside instead of overwriting it', async (t) => {
+	await withTempDir(async (dir) => {
+		t.mock.method(console, 'warn', () => {});
+		for (const [id, text] of [
+			['mac', JSON.stringify({ ...snapshot('mac'), schemaVersion: 99 })],
+			['laptop', 'not json']
+		]) {
+			await writeFile(join(dir, `${id}.json`), text);
+			assert.equal(await fileStore(dir).save(snapshot(id)), 'stored');
+			const aside = (await readdir(dir)).filter((n) => n.startsWith(`${id}.json.invalid-`));
+			assert.equal(aside.length, 1);
+			assert.equal(await readFile(join(dir, aside[0]), 'utf8'), text);
+		}
+		assert.equal((await fileStore(dir).list()).length, 2);
+	});
+});
+
+test('a save is refused while the stored file cannot be read, then merges with it', async (t) => {
+	await withTempDir(async (dir) => {
+		t.mock.method(console, 'warn', () => {});
+		const file = join(dir, 'mac.json');
+		// A link to itself fails every read with ELOOP, also for root.
+		await symlink(file, file);
+		const store = fileStore(dir);
+		const fresh = withRows([dayRow('2026-11-13', 'm', 5)], '2026-11-14T22:00:00Z');
+		await assert.rejects(store.save(fresh), /ELOOP/);
+		assert.deepEqual(await readdir(dir), ['mac.json']);
+
+		await rm(file);
+		const old = withRows([dayRow('2026-09-20', 'm', 3)], '2026-11-14T10:00:00Z');
+		await writeFile(file, JSON.stringify(old));
+		assert.equal(await store.save(fresh), 'stored');
+		const [stored] = await fileStore(dir).list();
+		assert.deepEqual(
+			stored.hourly.map((r) => r.hour),
+			['2026-09-20T00:00:00Z', '2026-11-13T00:00:00Z']
+		);
 	});
 });
 

@@ -282,6 +282,8 @@ shows it. All time has no session count (`sessions: null`): collectors count dis
 on the device for 7, 30 and 90 days only. A device file holds at most 50,000 rows. Past that, the oldest kept days are dropped
 and the server logs a warning. A snapshot older than the stored one is ignored (`"result":
 "stale"`), so retries and duplicate posts are harmless. Files in the directory that are not valid snapshots are ignored with a warning.
+When a device posts and its stored file is invalid, that file is first moved to
+`<device>.json.invalid-<time>`. If the file cannot be read at all, the post fails and the file stays.
 
 Ingest limits: request bodies up to 2 MB, 16 MB after decompression, `gzip` or `identity` encoding
 only. An invalid snapshot gets `422` with the first five problems. Dates before 2020-01-01 are
