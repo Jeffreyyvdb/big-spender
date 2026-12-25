@@ -34,7 +34,7 @@ const usd = (n: number) =>
 const names = (dir: string) => readdir(dir).catch(() => undefined);
 
 async function readEnv(ctx: Context): Promise<Record<string, string>> {
-	return parseEnv(await readFile(ctx.paths.envFile, 'utf8').catch(() => ''));
+	return parseEnv(await readFile(ctx.paths.collectorEnvFile, 'utf8').catch(() => ''));
 }
 
 /** What to do when there is no usage. `install --local` would disconnect a server-mode machine. */

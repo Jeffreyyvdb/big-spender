@@ -135,6 +135,20 @@ test('report on a folder with no usage says how to start, and an env file sets t
 	});
 });
 
+test('report reads the env file the collector reads, wherever it points', async () => {
+	await withSandbox(async (box) => {
+		const custom = join(box.home, 'custom.env');
+		for (const name of ['BIG_SPENDER_ENV_FILE', 'USAGE_ENV_FILE']) {
+			const dir = join(box.home, name);
+			await writeInbox(dir, 'laptop', '2026-11-14', snapshot('laptop'));
+			await writeFile(custom, `BIG_SPENDER_LOCAL_DIR=${dir}\n`);
+			const { ctx, err } = harness(box, { env: { [name]: custom } });
+			assert.equal(await main(['report'], ctx), 0, `${name}: ${err.join('\n')}`);
+			assert.ok((await readdir(dir)).includes('report.html'));
+		}
+	});
+});
+
 test('report on a machine that sends to a server does not suggest switching it to local mode', async () => {
 	await withSandbox(async (box) => {
 		await mkdir(join(box.env.XDG_CONFIG_HOME, 'big-spender'), { recursive: true });
