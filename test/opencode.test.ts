@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -507,6 +508,102 @@ test('the server drops usage and sessions of an OpenCode message rewritten to an
 				pass
 			);
 		}
+	});
+});
+
+/** Rewrites a stored 1.x message in place, as OpenCode does while it runs. */
+function rewriteV1(db: DatabaseSync, id: string, ts: number, model: string, t: Tokens) {
+	const data = { role: 'assistant', time: { created: ts }, modelID: model, providerID: 'zai' };
+	db.prepare('UPDATE message SET data = ? WHERE id = ?').run(
+		JSON.stringify({ ...data, tokens: t }),
+		id
+	);
+}
+
+test('an OpenCode session leaves a bucket only when its last message there does', async () => {
+	await withSandbox(async ({ env, home }) => {
+		const { db } = await setup(home, {});
+		const ts = Math.floor(Date.now() / HOUR_MS) * HOUR_MS - 2 * HOUR_MS;
+		const add = (id: string, session: string, model: string) =>
+			v1(db, id, session, ts, model, 'zai', tokens(10, 1));
+		// Both messages leave; one of two leaves; one leaves as another enters, in both orders; one
+		// drops to zero, alone and beside another; one leaves another that is gone from the database.
+		add('msg_01', 'both', 'old');
+		add('msg_02', 'both', 'old');
+		add('msg_03', 'one', 'old');
+		add('msg_04', 'one', 'old');
+		add('msg_05', 'swap', 'old');
+		add('msg_06', 'swap', 'new');
+		add('msg_07', 'swapped', 'new');
+		add('msg_08', 'swapped', 'old');
+		add('msg_09', 'zero', 'old');
+		add('msg_10', 'zero-one', 'old');
+		add('msg_11', 'zero-one', 'old');
+		add('msg_12', 'deleted', 'old');
+		add('msg_13', 'deleted', 'old');
+		add('msg_14', 'hour', 'old');
+		await collect(env);
+
+		for (const id of ['01', '02', '03', '05', '08', '12']) {
+			rewriteV1(db, `msg_${id}`, ts, 'new', tokens(10, 1));
+		}
+		for (const id of ['06', '07']) rewriteV1(db, `msg_${id}`, ts, 'old', tokens(10, 1));
+		for (const id of ['09', '10']) rewriteV1(db, `msg_${id}`, ts, 'old', tokens(0, 0));
+		rewriteV1(db, 'msg_14', ts + HOUR_MS, 'old', tokens(10, 1));
+		db.prepare('DELETE FROM message WHERE id = ?').run('msg_13');
+		db.close();
+
+		const names = ['both', 'one', 'swap', 'swapped', 'zero', 'zero-one', 'deleted', 'hour'];
+		const hash = (s: string) =>
+			createHash('sha256').update(`opencode:${s}`).digest('base64url').slice(0, 16);
+		for (const pass of ['first run', 'second run']) {
+			await collect(env);
+			const state = JSON.parse(
+				await readFile(join(home, '.cache', 'big-spender', 'state.json'), 'utf8')
+			);
+			const sessions = (at: number, model: string) => {
+				const stored: string[] = state.buckets[`${at}|opencode|${model}|0`].sessions;
+				assert.equal(new Set(stored).size, stored.length, 'no session twice');
+				return names.filter((n) => stored.includes(hash(n)));
+			};
+			assert.deepEqual(
+				sessions(ts, 'old'),
+				['one', 'swap', 'swapped', 'zero-one', 'deleted'],
+				pass
+			);
+			assert.deepEqual(sessions(ts, 'new'), ['both', 'one', 'swap', 'swapped', 'deleted'], pass);
+			assert.deepEqual(sessions(ts + HOUR_MS, 'old'), ['hour'], pass);
+		}
+	});
+});
+
+test('OpenCode messages that move together are settled in one pass over the state', async () => {
+	await withSandbox(async ({ env, home }) => {
+		const { db } = await setup(home, {});
+		const ts = Math.floor(Date.now() / HOUR_MS) * HOUR_MS - HOUR_MS;
+		const ids = Array.from({ length: 50 }, (_, i) => `msg_${i}`);
+		for (const id of ids) v1(db, id, `ses_${id}`, ts, 'old', 'zai', tokens(10, 1));
+		await collect(env);
+		for (const id of ids) rewriteV1(db, id, ts, 'new', tokens(10, 1));
+		db.close();
+
+		// Counts how often the collector lists every counted message, without timing anything.
+		const probe = join(home, 'probe.mjs');
+		await writeFile(
+			probe,
+			`const entries = Object.entries;
+			let passes = 0;
+			Object.entries = (o) => {
+				const all = entries(o);
+				if (all[0]?.[0].startsWith('o:')) passes++;
+				return all;
+			};
+			process.on('exit', () => console.error('passes=' + passes));`
+		);
+		const { snapshot, stderr } = await collect({ ...env, NODE_OPTIONS: `--import=${probe}` });
+		assert.deepEqual(byModel(snapshot), { old: [0, 0, 0, 0, 0], new: [500, 0, 0, 50, 0] });
+		const passes = Number(/passes=(\d+)/.exec(stderr)?.[1]);
+		assert.ok(passes > 0 && passes < 10, `${passes} passes over the messages for 50 moves`);
 	});
 });
 
