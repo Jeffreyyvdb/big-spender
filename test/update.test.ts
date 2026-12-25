@@ -185,6 +185,26 @@ test('big-spender update runs the bundled updater and returns its exit code', as
 	});
 });
 
+test('status and update reject unknown arguments without running anything', async () => {
+	await withSandbox(async (box) => {
+		const ran = join(box.home, 'ran');
+		const script = join(box.home, 'script.mjs');
+		await writeFile(
+			script,
+			`import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(ran)}, '');\n`
+		);
+		for (const name of ['status', 'update']) {
+			for (const arg of ['--dry-run', 'extra']) {
+				const { ctx, err } = harness(box);
+				const code = await main([name, arg], { ...ctx, collector: script, updater: script });
+				assert.equal(code, 2, `${name} ${arg}`);
+				assert.ok(err.join('\n').includes(`Usage: big-spender ${name}`));
+				assert.equal(existsSync(ran), false, `${name} ${arg} ran its script`);
+			}
+		}
+	});
+});
+
 test('the install it starts is marked as the update job only when the job started the updater', async () => {
 	await withSandbox(async (box) => {
 		const seen = join(box.home, 'seen');
