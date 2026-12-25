@@ -60,6 +60,11 @@ const PRICING_TTL_MS = DAY_MS;
 const POST_ATTEMPTS = 4;
 const CURSOR_DEVICE_ID = 'cursor';
 const CURSOR_PAGE_SIZE = 1000;
+// Cursor days before the last read's own day that the next hourly read asks for again.
+const CURSOR_REREAD_DAYS = 2;
+// Two hours short of a day, so that hourly runs, which the timer starts up to 5 minutes late, read
+// all 90 days at least every 24 hours.
+const CURSOR_FULL_READ_MS = 22 * HOUR_MS;
 // The server's date floor (EARLIEST_DATE in schema.ts); the backfill reads from here.
 const CURSOR_EARLIEST_MS = Date.parse('2020-01-01T00:00:00Z');
 
@@ -183,7 +188,9 @@ async function acquireLock() {
  * @typedef {{ provider: string, account?: string, window: string, resetsAt: string, peakPercent: number, hitAt?: string }} Limit
  * vibe holds, per hashed Mistral Vibe session id, [latest update, uncached input, cached input,
  * output]: the running totals already counted; see readVibe.
- * @typedef {{ version: number, files: Record<string, FileState>, seen: Record<string, Seen>, buckets: Record<string, Bucket>, limits?: Record<string, Limit>, fixes?: string[], rescan?: string[], cursorBackfills?: string[], vibe?: Record<string, number[]> }} State
+ * cursorKept holds the closed days of the last Cursor read; see keepCursor.
+ * @typedef {{ id: string, fullAt: number, readAt: number, buckets: Record<string, Bucket> }} CursorKept
+ * @typedef {{ version: number, files: Record<string, FileState>, seen: Record<string, Seen>, buckets: Record<string, Bucket>, limits?: Record<string, Limit>, fixes?: string[], rescan?: string[], cursorBackfills?: string[], cursorKept?: CursorKept, vibe?: Record<string, number[]> }} State
  * cursorBackfills holds a hash of each ingest URL and Cursor API key pair whose server stored the
  * account's full history. Hashed, because an ingest URL can carry a credential.
  */
@@ -296,6 +303,8 @@ function pruneState(state, cutoffMs) {
 	for (const [key, w] of Object.entries(state.limits ?? {})) {
 		if (Date.parse(w.resetsAt) < cutoffMs) delete state.limits[key];
 	}
+	// Left behind when the Cursor key was removed.
+	if (!(state.cursorKept?.readAt >= cutoffMs)) delete state.cursorKept;
 }
 
 // Same rule as mergeLimits in src/limits.ts (this file ships alone, so it cannot import it): one
@@ -3799,23 +3808,91 @@ function cursorBuckets(events) {
 	return buckets;
 }
 
+/** The first day the read after one at `readAt` asks for again. Whole UTC days, as the server replaces. */
+const cursorRereadFrom = (readAt) => (Math.floor(readAt / DAY_MS) - CURSOR_REREAD_DAYS) * DAY_MS;
+
+const isCount = (v) => Number.isFinite(v) && v >= 0;
+
+/**
+ * The kept days when this run may build on them, or null when it must read everything. Counting
+ * from the last read's day, not today's, means a day is read once more after the two days that
+ * follow it have ended, and a gap between runs leaves no day unread.
+ * @param {any} kept @param {string} id @param {number} nowMs
+ * @returns {CursorKept | null}
+ */
+function usableCursorKept(kept, id, nowMs) {
+	if (!isObject(kept) || kept.id !== id || !isObject(kept.buckets)) return null;
+	const { fullAt, readAt } = kept;
+	if (!Number.isSafeInteger(fullAt) || !Number.isSafeInteger(readAt)) return null;
+	// A read from the future means the clock went back, so its age says nothing.
+	if (fullAt > readAt || readAt > nowMs || nowMs - fullAt >= CURSOR_FULL_READ_MS) return null;
+	const before = cursorRereadFrom(readAt);
+	const intact = Object.entries(kept.buckets).every(([key, b]) => {
+		const hour = /^(\d+)\|cursor\|[a-z0-9._:@-]+\|0$/.exec(key)?.[1];
+		return (
+			hour !== undefined &&
+			Number(hour) % HOUR_MS === 0 &&
+			Number(hour) < before &&
+			isObject(b) &&
+			BUCKET_COUNTS.every((k) => isCount(b[k])) &&
+			Array.isArray(b.sessions) &&
+			b.sessions.every((s) => typeof s === 'string') &&
+			isObject(b.cost) &&
+			['input', 'cacheRead', 'cacheWrite', 'output', 'savings'].every((k) => isCount(b.cost[k]))
+		);
+	});
+	return intact ? kept : null;
+}
+
+/**
+ * What the next run needs from this read: the days it will not ask for again.
+ * @param {Record<string, Bucket>} buckets
+ * @param {{ id: string, fullAt: number, nowMs: number, coverageStartMs: number }} read
+ * @returns {CursorKept}
+ */
+function keepCursor(buckets, { id, fullAt, nowMs, coverageStartMs }) {
+	const before = cursorRereadFrom(nowMs);
+	const closed = Object.entries(buckets).filter(([key]) => {
+		const hourMs = Number(key.split('|')[0]);
+		return hourMs >= coverageStartMs && hourMs < before;
+	});
+	return { id, fullAt, readAt: nowMs, buckets: Object.fromEntries(closed) };
+}
+
 /**
  * The Cursor account's snapshot. Until a backfill has been posted it covers all history;
- * after that the same 90 days as the device snapshot, since the server keeps older days.
+ * after that the same 90 days as the device snapshot, since the server keeps older days. With
+ * usable kept days only the days after them are read. `keep` is what to store for the next run:
+ * nothing for an account whose 90 days fit in one page, because one request reads them all.
+ * @param {string} apiKey
+ * @param {{ id: string, backfill: boolean, kept: unknown, nowMs: number, coverageStartMs: number }} opts
  */
-async function cursorSnapshot(apiKey, backfill, nowMs, coverageStartMs) {
+async function cursorSnapshot(apiKey, { id, backfill, kept: stored, nowMs, coverageStartMs }) {
+	const kept = backfill ? null : usableCursorKept(stored, id, nowMs);
 	const token = await cursorAccessToken(apiKey);
-	const raw = await cursorEvents(token, backfill ? CURSOR_EARLIEST_MS : coverageStartMs, nowMs + 1);
+	const fromMs = kept
+		? cursorRereadFrom(kept.readAt)
+		: backfill
+			? CURSOR_EARLIEST_MS
+			: coverageStartMs;
+	const raw = await cursorEvents(token, fromMs, nowMs + 1);
 	const events = raw.map(parseCursorEvent).filter((e) => e !== null);
 	let firstMs = coverageStartMs;
 	for (const e of events) firstMs = Math.min(firstMs, Math.floor(e.ts / DAY_MS) * DAY_MS);
-	return buildSnapshot(cursorBuckets(events), (b) => b.cost, {
+	const buckets = { ...kept?.buckets, ...cursorBuckets(events) };
+	const built = buildSnapshot(buckets, (b) => b.cost, {
 		deviceId: CURSOR_DEVICE_ID,
 		pricingSource: 'cursor',
 		providers: ['claude', 'codex', 'cursor'],
 		nowMs,
 		coverageStartMs: firstMs
 	});
+	const paged =
+		kept || raw.filter((e) => Number(e.timestamp) >= coverageStartMs).length > CURSOR_PAGE_SIZE;
+	const keep = paged
+		? keepCursor(buckets, { id, fullAt: kept?.fullAt ?? nowMs, nowMs, coverageStartMs })
+		: undefined;
+	return { ...built, keep };
 }
 
 // ---------------------------------------------------------------------------
@@ -3980,7 +4057,13 @@ async function main() {
 		if (cursorKey) {
 			try {
 				assertHeaderSafe(cursorKey, 'BIG_SPENDER_CURSOR_API_KEY');
-				cursor = await cursorSnapshot(cursorKey, backfill, nowMs, coverageStartMs);
+				cursor = await cursorSnapshot(cursorKey, {
+					id: backfillId,
+					backfill,
+					kept: state.cursorKept,
+					nowMs,
+					coverageStartMs
+				});
 			} catch (err) {
 				cursorError = new Error(`Cursor: ${err?.message ?? err}`);
 			}
@@ -3994,6 +4077,14 @@ async function main() {
 			}
 			if (cursorError) throw cursorError;
 			return;
+		}
+		if (cursor && (cursor.keep || state.cursorKept)) {
+			// Saved before the posts: it records what Cursor answered, not what the server has. Every
+			// snapshot carries all 90 days, so the next one makes up for a failed post.
+			state.cursorKept = cursor.keep;
+			await saveState(state).catch((err) =>
+				log(`warning: could not keep the Cursor days for the next run: ${err?.message ?? err}`)
+			);
 		}
 		await deliver(device.snapshot);
 		if (cursorError) throw cursorError;
