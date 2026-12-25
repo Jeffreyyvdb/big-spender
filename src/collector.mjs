@@ -316,6 +316,46 @@ const LIMIT_TIMES_FROM = Date.parse('2020-01-01T00:00:00Z');
 const LIMIT_TIMES_TO = Date.parse('2100-01-01T00:00:00Z');
 const plausibleTime = (ms) => ms >= LIMIT_TIMES_FROM && ms < LIMIT_TIMES_TO;
 
+// Codex reports its limits on every token_count line, so addLimit must not walk every stored
+// window. This index, kept beside state.limits and never saved, groups the records by provider,
+// window and a LIMIT_SLOT_MS stretch of reset time. A record more than three slacks from a reported
+// reset cannot change what addLimit does: the account's own record is within one slack of the
+// report and can put the kept reset up to one slack earlier, a record without an account joins
+// within one slack of that, and another account's record only competes for it from nearer still.
+// So the report's slot and the two beside it hold everything that matters.
+const LIMIT_SLOT_MS = 3 * RESET_SLACK_MS;
+/** @type {WeakMap<Record<string, Limit>, { slots: Map<string, Map<string, { key: string, l: Limit, ms: number, order: number }>>, next: number }>} */
+const limitIndexes = new WeakMap();
+const limitSlot = (provider, window, ms) =>
+	`${provider}|${window}|${Math.floor(ms / LIMIT_SLOT_MS)}`;
+
+function indexLimit(index, key, l) {
+	const ms = Date.parse(l.resetsAt);
+	const slot = limitSlot(l.provider, l.window, ms);
+	if (!index.slots.has(slot)) index.slots.set(slot, new Map());
+	index.slots.get(slot).set(key, { key, l, ms, order: index.next++ });
+}
+
+function limitIndex(limits) {
+	let index = limitIndexes.get(limits);
+	if (!index) {
+		index = { slots: new Map(), next: 0 };
+		for (const [key, l] of Object.entries(limits)) indexLimit(index, key, l);
+		limitIndexes.set(limits, index);
+	}
+	return index;
+}
+
+// In the order of state.limits, which settles a tie between two records of one account. An entry
+// whose record has since been deleted or replaced is skipped, so nothing has to remove entries.
+function limitsNear(limits, provider, window, ms) {
+	const { slots } = limitIndex(limits);
+	return [ms - LIMIT_SLOT_MS, ms, ms + LIMIT_SLOT_MS]
+		.flatMap((at) => [...(slots.get(limitSlot(provider, window, at))?.values() ?? [])])
+		.filter(({ key, l }) => limits[key] === l)
+		.sort((a, b) => a.order - b.order);
+}
+
 /**
  * Returns the window name, reset time and account the record ended up with, or nothing when it
  * was rejected.
@@ -328,9 +368,7 @@ function addLimit(state, w) {
 	if (!plausibleTime(resetsAtMs) || !/^[a-z0-9_]{1,40}$/.test(window)) return;
 	if (w.hitMs !== undefined && !plausibleTime(w.hitMs)) return;
 	state.limits ??= {};
-	const sameWindow = Object.entries(state.limits)
-		.filter(([, l]) => l.provider === w.provider && l.window === window)
-		.map(([key, l]) => ({ key, l, ms: Date.parse(l.resetsAt) }));
+	const sameWindow = limitsNear(state.limits, w.provider, window, resetsAtMs);
 	const near = sameWindow
 		.map((r) => ({ ...r, gap: Math.abs(r.ms - resetsAtMs) }))
 		.filter((r) => r.gap <= RESET_SLACK_MS)
@@ -380,6 +418,7 @@ function addLimit(state, w) {
 		peakPercent: Math.max(percent, ...same.map(({ l }) => l.peakPercent)),
 		...(hits.length ? { hitAt: new Date(Math.min(...hits)).toISOString() } : {})
 	};
+	indexLimit(limitIndex(state.limits), key, state.limits[key]);
 	return { window, resetsAtMs, account };
 }
 

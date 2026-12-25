@@ -6,12 +6,12 @@ import { mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node
 import type { AddressInfo } from 'node:net';
 import { basename, join } from 'node:path';
 import { createServer } from 'node:http';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { createBigSpender } from '../src/server/index.ts';
 import { usageSnapshotSchema } from '../src/schema.ts';
 import { createHttpServer } from '../src/serve.ts';
-import { run, seedPricing, withSandbox } from './helpers.ts';
+import { run, seedPricing, withSandbox, type Sandbox } from './helpers.ts';
 
 const COLLECTOR = fileURLToPath(new URL('../src/collector.mjs', import.meta.url));
 
@@ -373,6 +373,7 @@ test('a Codex session archived after it was counted is not counted again', async
 });
 
 const iso = (ms: number) => new Date(ms).toISOString();
+const HOUR = 3_600_000;
 
 type Fixture = { claude: string; codex: string; resets: Record<string, number> };
 
@@ -542,6 +543,156 @@ test('limit windows are collected from Claude rejections and Codex rate limits',
 		const again = await dryRun(env);
 		assert.deepEqual(again.limits, snap.limits);
 		assert.deepEqual(usageOf(again), usageOf(snap));
+	});
+});
+
+type StoredLimit = {
+	provider: string;
+	account?: string;
+	window: string;
+	resetsAt: string;
+	peakPercent: number;
+	hitAt?: string;
+};
+const limitKey = (l: StoredLimit) =>
+	`${l.provider}|${l.window}|${Date.parse(l.resetsAt)}${l.account ? `|${l.account}` : ''}`;
+
+// Runs the collector over one Codex log on top of stored windows; returns the windows then stored.
+async function limitsAfter(
+	{ home, env }: Sandbox,
+	stored: StoredLimit[],
+	reports: { resetMs: number; percent: number }[],
+	extraEnv: Record<string, string> = {}
+) {
+	const cache = join(env.XDG_CACHE_HOME, 'big-spender');
+	const sessions = join(home, '.codex', 'sessions');
+	await seedPricing(cache);
+	await mkdir(sessions, { recursive: true });
+	await writeFile(
+		join(cache, 'state.json'),
+		JSON.stringify({
+			version: 1,
+			files: {},
+			seen: {},
+			buckets: {},
+			limits: Object.fromEntries(stored.map((l) => [limitKey(l), l])),
+			fixes: ['claude-final-output', 'usage-limits', 'codex-refusals']
+		})
+	);
+	const lines = reports.map(({ resetMs, percent }) =>
+		JSON.stringify({
+			type: 'event_msg',
+			timestamp: iso(Date.now()),
+			payload: {
+				type: 'token_count',
+				info: null,
+				rate_limits: {
+					primary: { used_percent: percent, window_minutes: 300, resets_at: resetMs / 1000 }
+				}
+			}
+		})
+	);
+	await writeFile(join(sessions, 'rollout-a.jsonl'), lines.join('\n') + '\n');
+	await dryRun({ ...env, ...extraEnv });
+	const state = JSON.parse(await readFile(join(cache, 'state.json'), 'utf8'));
+	return Object.entries<StoredLimit>(state.limits);
+}
+
+test('a Codex limit line finds its stored window by reset time', async () => {
+	const MIN = 60_000;
+	// A multiple of six hours, where the index starts a new slot: the resets below lie on both sides.
+	const base = Math.floor(Date.now() / (6 * HOUR)) * 6 * HOUR;
+	const at = (minutes: number, peakPercent: number, account?: string): StoredLimit => ({
+		provider: 'codex',
+		...(account ? { account } : {}),
+		window: 'five_hour',
+		resetsAt: iso(base + minutes * MIN),
+		peakPercent
+	});
+	const cases: [string, StoredLimit[], [number, number][], StoredLimit[]][] = [
+		['two minutes later is the same window', [at(-1, 10)], [[1, 20]], [at(-1, 20)]],
+		['three minutes later is another', [at(-1, 10)], [[2, 20]], [at(-1, 10), at(2, 20)]],
+		['an earlier reset is kept', [at(1, 10)], [[-1, 5]], [at(-1, 10)]],
+		[
+			'an account goes before a nearer record without one, and keeps its reset',
+			[at(0, 10), at(2, 20, 'a')],
+			[[0, 30]],
+			[at(0, 10), at(2, 30, 'a')]
+		],
+		[
+			'accounts at the same distance: the first in sort order',
+			[at(1, 10, 'b'), at(-1, 20, 'a')],
+			[[0, 30]],
+			[at(1, 10, 'b'), at(-1, 30, 'a')]
+		],
+		[
+			'one account at the same distance: the first on file, which then goes last',
+			[at(2, 10, 'a'), at(-2, 20, 'a')],
+			[
+				[0, 30],
+				[0, 40]
+			],
+			[at(2, 30, 'a'), at(-2, 40, 'a')]
+		],
+		[
+			'a moved window is found again at its new reset',
+			[at(1, 10)],
+			[
+				[-1, 20],
+				[-3, 30],
+				[-1, 40]
+			],
+			[at(-3, 40)]
+		]
+	];
+	for (const [name, stored, reports, expected] of cases) {
+		await withSandbox(async (box) => {
+			const limits = await limitsAfter(
+				box,
+				stored,
+				reports.map(([minutes, percent]) => ({ resetMs: base + minutes * MIN, percent }))
+			);
+			assert.deepEqual(
+				limits,
+				expected.map((l) => [limitKey(l), l]),
+				name
+			);
+		});
+	}
+});
+
+test('a Codex limit line does not walk every stored window', async () => {
+	await withSandbox(async (box) => {
+		// Counts the dates parsed in the whole run; reading a stored window's reset takes one.
+		const counter = join(box.home, 'counter.mjs');
+		const out = join(box.home, 'parsed');
+		await writeFile(
+			counter,
+			`import { writeFileSync } from 'node:fs';
+			const parse = Date.parse;
+			let n = 0;
+			Date.parse = (s) => (n++, parse(s));
+			process.on('exit', () => writeFileSync(${JSON.stringify(out)}, String(n)));`
+		);
+		const now = Math.floor(Date.now() / HOUR) * HOUR;
+		const stored = Array.from({ length: 1000 }, (_, i) => ({
+			provider: 'codex',
+			window: 'five_hour',
+			resetsAt: iso(now - i * HOUR),
+			peakPercent: 10
+		}));
+		const reports = Array.from({ length: 500 }, (_, i) => ({
+			resetMs: now - (i % 5) * HOUR,
+			percent: 50
+		}));
+		const limits = await limitsAfter(box, stored, reports, {
+			NODE_OPTIONS: `--import=${pathToFileURL(counter).href}`
+		});
+		assert.equal(limits.length, stored.length);
+		assert.equal(limits.filter(([, l]) => l.peakPercent === 50).length, 5);
+		// A few per stored window and per line. Walking them for each line takes 500,000.
+		const parsed = Number(await readFile(out, 'utf8'));
+		assert.ok(parsed > 0 && parsed < 10 * (stored.length + reports.length), `parsed ${parsed}`);
 	});
 });
 
