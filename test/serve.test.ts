@@ -142,6 +142,11 @@ test('serve config comes from flags, then env, then defaults', async () => {
 	});
 });
 
+test('an empty PORT or BIG_SPENDER_DATA_DIR counts as unset', async () => {
+	const config = await loadServeConfig([], { PORT: '', BIG_SPENDER_DATA_DIR: '' });
+	assert.deepEqual([config.port, config.dataDir], [8787, './data']);
+});
+
 test('bad serve config is rejected', async () => {
 	await withTempDir(async (dir) => {
 		await assert.rejects(loadServeConfig(['--port', 'abc'], {}), /invalid port/);
