@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { main } from '../src/cli.ts';
-import { usageSnapshotSchema, type UsageRow, type UsageSnapshot } from '../src/schema.ts';
+import type { UsageRow, UsageSnapshot } from '../src/schema.ts';
 import { createBigSpender } from '../src/server/index.ts';
 import {
 	harness,
@@ -608,8 +608,8 @@ describe('cursor', { concurrency: Math.min(4, availableParallelism()) }, () => {
 	};
 
 	/**
-	 * A Cursor account with 1100 events, one more page than fits, read by a collector whose clock the
-	 * test sets. They fall in one hour on each of 60 days, so a run has few buckets to work through.
+	 * A Cursor account read by a collector whose clock the test sets. Its 1100 events are more than
+	 * one page holds, and sit close together on each of 60 days so that every run is cheap.
 	 */
 	async function withHourly(fn: (h: Hourly) => Promise<void>, count = 1100) {
 		const events = Array.from({ length: count }, (_, i) =>
