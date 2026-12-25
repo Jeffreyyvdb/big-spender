@@ -324,9 +324,10 @@ const plausibleTime = (ms) => ms >= LIMIT_TIMES_FROM && ms < LIMIT_TIMES_TO;
 // that, and another account's record only competes for it from nearer still. So the report's slot
 // and the two beside it hold everything that matters.
 //
-// The index cannot go stale. limitIndex puts a proxy in place of state.limits, and any write
-// through it drops the index, which the next call rebuilds; a new object in state.limits gets its
-// own. Only addLimit writes around the proxy. Records are frozen, so none can change slot in place.
+// Code that changes state.limits directly cannot leave the index stale. limitIndex puts a proxy in
+// place of state.limits, and a record written through it drops the index, which the next call
+// rebuilds; a new object in state.limits gets its own index. Only addLimit writes around the proxy.
+// Records are frozen, so none can move to another reset in place.
 const LIMIT_SLOT_MS = 3 * RESET_SLACK_MS;
 const limitIndexes = new WeakMap();
 const limitSlot = (provider, window, ms) =>
@@ -344,16 +345,12 @@ function limitIndex(state) {
 	if (!index) {
 		const limits = state.limits ?? {};
 		index = { limits, slots: null, next: 0 };
-		const dropping =
-			(op) =>
-			(...args) => {
-				index.slots = null;
-				return op(...args);
-			};
-		// An assignment reaches the defineProperty trap too.
+		// An assignment reaches this trap too. A deleted record needs none: limitsNear skips it.
 		state.limits = new Proxy(limits, {
-			defineProperty: dropping(Reflect.defineProperty),
-			deleteProperty: dropping(Reflect.deleteProperty)
+			defineProperty(...args) {
+				index.slots = null;
+				return Reflect.defineProperty(...args);
+			}
 		});
 		limitIndexes.set(state.limits, index);
 	}
@@ -366,7 +363,7 @@ function limitIndex(state) {
 }
 
 // In the order of state.limits, which settles a tie between two records of one account. An entry
-// whose record addLimit has since deleted or replaced is skipped, so nothing has to remove entries.
+// whose record has since been deleted or replaced is skipped, so nothing has to remove entries.
 function limitsNear({ limits, slots }, provider, window, ms) {
 	return [ms - LIMIT_SLOT_MS, ms, ms + LIMIT_SLOT_MS]
 		.flatMap((at) => [...(slots.get(limitSlot(provider, window, at))?.values() ?? [])])
