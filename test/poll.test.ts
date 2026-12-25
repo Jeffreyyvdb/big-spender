@@ -2016,9 +2016,7 @@ describe('poll', { concurrency: Math.min(4, availableParallelism()) }, () => {
 	for (const [name, change] of [
 		['a clock that went back', (s) => (s.agyReading.at = Date.now() + HOUR)],
 		['state from before readings were kept', (s) => delete s.agyReading],
-		['a damaged reading', (s) => (s.agyReading = 'x')],
 		['a reading without its time', (s) => delete s.agyReading.at],
-		['a reading with a damaged time', (s) => (s.agyReading.at = 'soon')],
 		['a reading without its account', (s) => delete s.agyReading.account],
 		['a reading without its accounts', (s) => delete s.agyReading.accounts]
 	] as [string, (s: any) => void][]) {

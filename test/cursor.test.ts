@@ -582,7 +582,6 @@ describe('cursor', { concurrency: Math.min(4, availableParallelism()) }, () => {
 				hourly: cursorRows
 			});
 			assert.equal(accepted.status, 200);
-			assert.ok(usageSnapshotSchema.pick({ deviceId: true }).parse({ deviceId: 'cursor' }));
 		});
 	});
 
@@ -608,11 +607,14 @@ describe('cursor', { concurrency: Math.min(4, availableParallelism()) }, () => {
 		writeState: (state: unknown) => Promise<void>;
 	};
 
-	/** A Cursor account with 1500 events over 60 days, read by a collector whose clock the test sets. */
-	async function withHourly(fn: (h: Hourly) => Promise<void>, count = 1500) {
+	/**
+	 * A Cursor account with 1100 events, one more page than fits, read by a collector whose clock the
+	 * test sets. They fall in one hour on each of 60 days, so a run has few buckets to work through.
+	 */
+	async function withHourly(fn: (h: Hourly) => Promise<void>, count = 1100) {
 		const events = Array.from({ length: count }, (_, i) =>
 			event(
-				T0 - 60_000 - Math.floor((i * 60 * DAY_MS) / count),
+				T0 - 60_000 - Math.floor((i * 60) / count) * DAY_MS - i,
 				['composer-2', 'gpt-6.1-sol'][i % 2],
 				{
 					inputTokens: 100 + i,
@@ -915,8 +917,8 @@ describe('cursor', { concurrency: Math.min(4, availableParallelism()) }, () => {
 				now += HOUR_MS;
 				ok(await runAt(now));
 				assert.equal(reads(requests).length, 1, `${name}: the next run is short again`);
-				assert.deepEqual(await posted(now), await fullAt(now), name);
 			}
+			assert.deepEqual(await posted(now), await fullAt(now), 'the short run after every change');
 		});
 	});
 

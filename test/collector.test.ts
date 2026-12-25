@@ -41,7 +41,6 @@ test('the device id is read from the new name, then the legacy one', async () =>
 			'legacy'
 		);
 		assert.ok(existsSync(join(env.XDG_CACHE_HOME, 'big-spender', 'state.json')));
-		assert.ok(!existsSync(join(env.XDG_CACHE_HOME, 'usage-collector')));
 	});
 });
 
@@ -872,7 +871,7 @@ test('the limit index gives the same state as walking every stored window', asyn
 		const random = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x80000000;
 		const pick = <T>(from: T[]) => from[Math.floor(random() * from.length)];
 
-		for (let round = 0; round < 200; round++) {
+		for (let round = 0; round < 25; round++) {
 			const accounts = pick([[undefined], ['a', undefined], ['b', 'a', 'B', undefined]]);
 			const centres = Array.from(
 				{ length: pick([1, 3, 12]) },

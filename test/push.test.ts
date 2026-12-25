@@ -125,8 +125,7 @@ test('the CLI entry point runs from source and exits 2 without a known command',
 
 		const unknown = await run(cli, ['nope'], box.env);
 		assert.equal(unknown.code, 2);
-		const noArgs = await run(cli, [], box.env);
-		assert.equal(noArgs.code, 2);
+		assert.equal(await main([], harness(box).ctx), 2);
 	});
 });
 

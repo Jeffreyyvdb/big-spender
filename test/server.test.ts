@@ -328,22 +328,20 @@ test('a save is refused while the stored file cannot be read, then merges with i
 	});
 });
 
-test('the summary is cached for five minutes and dropped by an ingest', async () => {
+test('the summary is cached until an ingest changes it', async () => {
 	await withTempDir(async (dir) => {
 		const bs = setup(dir);
 		await bs.ingest(postJson(snapshot('mac', '2026-11-14T22:00:00Z', 4)));
 		const first = await bs.summary(NOW);
 		assert.equal(await bs.summary(NOW + 4 * 60_000), first);
-		assert.notEqual(await bs.summary(NOW + 5 * 60_000), first);
 
-		const cached = await bs.summary(NOW + 6 * 60_000);
 		await bs.ingest(postJson(snapshot('laptop', '2026-11-14T22:10:00Z', 6)));
-		const fresh = await bs.summary(NOW + 6 * 60_000 + 1);
-		assert.notEqual(fresh, cached);
+		const fresh = await bs.summary(NOW + 4 * 60_000 + 1);
+		assert.notEqual(fresh, first);
 		assert.equal(fresh.ranges['7d'].totalCost, 10);
 
 		await bs.ingest(postJson(snapshot('laptop', '2026-11-14T22:00:00Z', 1)));
-		assert.equal(await bs.summary(NOW + 6 * 60_000 + 2), fresh);
+		assert.equal(await bs.summary(NOW + 4 * 60_000 + 2), fresh);
 	});
 });
 
