@@ -1815,7 +1815,7 @@ type AgyBox = {
 	age: (hours: number) => Promise<void>;
 	state: () => Promise<any>;
 	setState: (change: (state: any) => void) => Promise<void>;
-	/** Two runs that read the same and then an hour, so the next run may keep the reading. */
+	/** A run that reads and then an hour, so the next run may keep the reading. */
 	settle: () => Promise<void>;
 };
 
@@ -1877,7 +1877,6 @@ async function withAgy(fn: (t: AgyBox) => Promise<void>) {
 				setState,
 				settle: async () => {
 					await collectAgy();
-					await collectAgy();
 					await age(1);
 				}
 			});
@@ -1903,14 +1902,11 @@ agyTest('an idle machine keeps the agy reading and still sends it', async (t) =>
 	const first = await t.collectAgy();
 	assert.equal(await t.starts(), 1);
 	assert.match(first.stderr, /polled antigravity usage/);
-	// One reading does not show that the account is quiet elsewhere; two that say the same do.
-	await t.collectAgy();
-	assert.equal(await t.starts(), 2);
 	await touchFile(join(conversations(t.box), 'old.db'), 24);
 	for (const hours of [1, 1]) {
 		await t.age(hours);
 		const kept = await t.collectAgy();
-		assert.equal(await t.starts(), 2);
+		assert.equal(await t.starts(), 1);
 		assert.deepEqual(kept.snap.limits, first.snap.limits);
 		assert.equal(warnings(kept.stderr), 0, kept.stderr);
 		assert.doesNotMatch(kept.stderr, /polled antigravity/);
@@ -1920,21 +1916,35 @@ agyTest('an idle machine keeps the agy reading and still sends it', async (t) =>
 	await noTrace(t.box, first);
 	await t.age(1);
 	await t.collectAgy();
-	assert.equal(await t.starts(), 3, 'a reading three hours old is taken again');
+	assert.equal(await t.starts(), 2, 'a reading three hours old is taken again');
 });
 
-agyTest('agy runs every hour while its readings change', async (t) => {
-	await t.settle();
-	await t.age(2);
-	await t.usage(0.3);
-	await t.collectAgy();
-	assert.equal(await t.starts(), 3);
-	await t.age(1);
-	await t.usage(0.2);
-	const res = await t.collectAgy();
-	assert.equal(await t.starts(), 4);
-	assert.equal(windows(res.snap, 'antigravity')[0][2], 80);
-});
+for (const [minutes, starts] of [
+	[60, 2],
+	[90, 1],
+	// The reset on file can be up to two minutes early, and one that has passed needs no reading.
+	[-1, 2],
+	[-10, 1]
+]) {
+	agyTest(
+		`${starts === 2 ? 'starts' : 'does not start'} agy ${minutes} minutes before a reset`,
+		async (t) => {
+			await t.settle();
+			await t.setState((s) => {
+				const [w] = Object.values(s.limits) as Win[];
+				s.limits.x = {
+					...w,
+					window: 'five_hour_gemini',
+					resetsAt: iso(Date.now() + minutes * 60_000)
+				};
+				// Another account's windows are not agy's to read.
+				s.limits.y = { ...s.limits.x, account: 'another', resetsAt: iso(Date.now() + 30 * 60_000) };
+			});
+			await t.collectAgy();
+			assert.equal(await t.starts(), starts);
+		}
+	);
+}
 
 for (const [name, file] of [
 	['database', 'a.db'],
@@ -1947,7 +1957,7 @@ for (const [name, file] of [
 		await touchFile(join(conversations(t.box), file), 0.5);
 		await t.usage(0);
 		const res = await t.collectAgy();
-		assert.equal(await t.starts(), 3);
+		assert.equal(await t.starts(), 2);
 		assert.equal(windows(res.snap, 'antigravity')[0][2], 100);
 	});
 }
@@ -1956,14 +1966,14 @@ agyTest('use in the minutes before the reading counts as after it', async (t) =>
 	await t.settle();
 	await touchFile(join(conversations(t.box), 'a.db'), 1 + 3 / 60);
 	await t.collectAgy();
-	assert.equal(await t.starts(), 3);
+	assert.equal(await t.starts(), 2);
 });
 
 agyTest('use in a T3 profile or ANTIGRAVITY_DATA_DIR starts agy', async (t) => {
 	await t.settle();
 	await touchFile(join(agProfileDir(t.box), 'conversations', 'a.db'), 0.5);
 	await t.collectAgy();
-	assert.equal(await t.starts(), 3);
+	assert.equal(await t.starts(), 2);
 	await t.settle();
 	await touchFile(join(agProfileDir(t.box), 'conversations', 'a.db'), 24);
 	const starts = await t.starts();
@@ -1991,13 +2001,13 @@ agyTest('files agy writes itself, and an empty write-ahead log, are not use', as
 	);
 	await t.settle();
 	await t.collectAgy();
-	assert.equal(await t.starts(), 2);
+	assert.equal(await t.starts(), 1);
 });
 
 agyTest('a refusal logged after a kept reading starts agy and joins its window', async (t) => {
 	await t.settle();
 	await t.collectAgy(AG_TZ);
-	assert.equal(await t.starts(), 2);
+	assert.equal(await t.starts(), 1);
 	const refusedAt = Date.now() - 10 * 60_000;
 	const minutes = Math.round((NEXT_HOUR + 48 * HOUR - refusedAt) / 60_000);
 	await writeAgLog(
@@ -2006,7 +2016,7 @@ agyTest('a refusal logged after a kept reading starts agy and joins its window',
 		agRefusalLines(refusedAt, `${Math.floor(minutes / 60)}h${minutes % 60}m0s`)
 	);
 	const res = await t.collectAgy(AG_TZ);
-	assert.equal(await t.starts(), 3);
+	assert.equal(await t.starts(), 2);
 	assert.equal(windows(res.snap, 'antigravity')[0][2], 100);
 	assert.ok(windows(res.snap, 'antigravity')[0][3]);
 });
@@ -2015,7 +2025,7 @@ agyTest('a failed agy is not a reading and is tried again every run', async (t) 
 	await t.settle();
 	await touchFile(join(conversations(t.box), 'a.db'), 0.5);
 	await t.also('exit 1');
-	for (const starts of [3, 4]) {
+	for (const starts of [2, 3]) {
 		const res = await t.collectAgy();
 		assert.equal(await t.starts(), starts);
 		assert.equal(warnings(res.stderr), 1, res.stderr);
@@ -2024,7 +2034,7 @@ agyTest('a failed agy is not a reading and is tried again every run', async (t) 
 	await t.also('');
 	await t.usage(0.1);
 	const res = await t.collectAgy();
-	assert.equal(await t.starts(), 5);
+	assert.equal(await t.starts(), 4);
 	assert.equal(windows(res.snap, 'antigravity')[0][2], 90);
 });
 
@@ -2038,7 +2048,7 @@ agyTest(
 		t.api.agDaily.body = { groups: [{ buckets: [agBucket('3p-5h', '5h', 0.5, NEXT_HOUR)] }] };
 		t.seen.length = 0;
 		const res = await t.collectAgy();
-		assert.equal(await t.starts(), 2);
+		assert.equal(await t.starts(), 1);
 		assert.equal(t.seen.length, 2);
 		assert.equal(warnings(res.stderr), 0, res.stderr);
 		assert.deepEqual(
@@ -2059,7 +2069,7 @@ agyTest('signing in to another account starts agy', async (t) => {
 	await writeT3AntigravityLogin(t.box, other);
 	await t.also(`echo 'applyAuthResult: email=other@Example.com, x' > "$2"`);
 	const res = await t.collectAgy();
-	assert.equal(await t.starts(), 3);
+	assert.equal(await t.starts(), 2);
 	assert.equal(warnings(res.stderr), 0, res.stderr);
 	assert.equal(accountsOf(res.snap, 'antigravity').size, 2);
 });
@@ -2077,14 +2087,14 @@ for (const [name, change] of [
 		await t.settle();
 		await t.setState(change);
 		await t.collectAgy();
-		assert.equal(await t.starts(), 3);
+		assert.equal(await t.starts(), 2);
 	});
 }
 
 agyTest('--reset, another binary and another account key start agy', async (t) => {
 	await t.settle();
 	await t.collectAgy({ BIG_SPENDER_INGEST_TOKEN: 'another-token-for-tests' });
-	assert.equal(await t.starts(), 3);
+	assert.equal(await t.starts(), 2);
 	await t.settle();
 	let starts = await t.starts();
 	await symlink(join(t.box.home, 'bin', 'agy'), join(t.box.home, 'agy-link'));

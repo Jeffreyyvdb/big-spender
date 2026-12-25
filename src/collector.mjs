@@ -184,9 +184,8 @@ async function acquireLock() {
  * vibe holds, per hashed Mistral Vibe session id, [latest update, uncached input, cached input,
  * output]: the running totals already counted; see readVibe.
  * agyReading is the last reading `agy usage` gave: when (ms), of which account (hashed), the
- * accounts signed in then, what it said, and whether the reading before it said the same. Without
- * `at`, the last attempt failed. `source` is a keyed hash of the binary's path.
- * @typedef {{ source: string, at?: number, account?: string, accounts?: string[], windows?: string, same?: boolean }} AgyReading
+ * accounts signed in then, and a keyed hash of the binary's path.
+ * @typedef {{ source: string, at: number, account: string, accounts: string[] }} AgyReading
  * @typedef {{ version: number, files: Record<string, FileState>, seen: Record<string, Seen>, buckets: Record<string, Bucket>, limits?: Record<string, Limit>, fixes?: string[], rescan?: string[], cursorBackfills?: string[], vibe?: Record<string, number[]>, agyReading?: AgyReading }} State
  * cursorBackfills holds a hash of each ingest URL and Cursor API key pair whose server stored the
  * account's full history. Hashed, because an ingest URL can carry a credential.
@@ -902,9 +901,12 @@ const ANTIGRAVITY_QUOTA = 'v1internal:retrieveUserQuotaSummary';
 
 // Starting agy costs far more than the rest of a run, so its last reading is kept while it can't
 // have changed; see antigravityGroups. A reading older than this is always taken again, for use of
-// the account on another machine, which leaves no trace here. The timer is hourly with up to five
-// minutes of delay, so this means every third run: well inside a 5-hour window.
+// the account on another machine, which leaves no trace here. With an hourly timer this means every
+// third run, so a 5-hour window opened elsewhere is on file well before its last hour.
 const AGY_MAX_AGE_MS = 2.5 * HOUR_MS;
+// The longest time to the next run: the timer is hourly with up to five minutes of delay, plus some
+// slack. A window that resets sooner gets its last reading now, so its peak is never an old one.
+const NEXT_RUN_MS = 70 * MINUTE_MS;
 // Use this shortly before a reading counts as after it: the quota may not have included it yet.
 const AGY_SETTLE_MS = 5 * MINUTE_MS;
 
@@ -947,7 +949,7 @@ async function antigravityUsedSince(sinceMs) {
  * Antigravity's logins by account, starting agy only when needed. Its last reading is kept, as a
  * login marked `kept` that is not polled, when all of this holds:
  * - it is of the same binary and account key, and younger than AGY_MAX_AGE_MS;
- * - it said the same as the one before it, so nothing was using the account elsewhere;
+ * - no window on file of its account resets before the next run;
  * - Antigravity was not used on this machine since;
  * - no login file or keyring entry names an account that was not there then, as after signing in
  *   to another one.
@@ -964,12 +966,20 @@ async function antigravityGroups(state, key, nowMs) {
 	const age = nowMs - last.at;
 	if (
 		last.source === source &&
-		last.same === true &&
 		typeof last.account === 'string' &&
 		Array.isArray(last.accounts) &&
 		Number.isFinite(last.at) &&
 		age >= 0 &&
 		age < AGY_MAX_AGE_MS &&
+		!Object.values(state.limits ?? {}).some((l) => {
+			const left = Date.parse(l.resetsAt) - nowMs;
+			return (
+				l.provider === provider &&
+				l.account === last.account &&
+				left > -RESET_SLACK_MS &&
+				left <= NEXT_RUN_MS
+			);
+		}) &&
 		!(await antigravityUsedSince(last.at - AGY_SETTLE_MS))
 	) {
 		const kept = { accountHash: last.account, kept: true };
@@ -984,31 +994,18 @@ async function antigravityGroups(state, key, nowMs) {
 			return groups;
 		}
 	}
-	// Without a time this is no reading, so if agy fails now the next run tries it again.
-	state.agyReading = { source, windows: last.windows };
-	return loginsByAccount(
+	// Gone until agy answers, so after a failure the next run tries it again.
+	delete state.agyReading;
+	const groups = loginsByAccount(
 		provider,
 		agy(() => agyLogin(binary)),
 		key
 	);
-}
-
-// Called when agy has answered. The time is that of the run's start, so use during the run counts
-// as after the reading.
-function rememberAgyReading(state, groups, account, windows, nowMs) {
-	const last = state.agyReading;
-	const said = windows
-		.map((w) => `${w.window} ${w.percent}`)
-		.sort()
-		.join(', ');
-	state.agyReading = {
-		source: last.source,
-		at: nowMs,
-		account,
-		accounts: groups.flatMap(([l]) => l.account ?? []),
-		windows: said,
-		same: said === last.windows
-	};
+	const accounts = groups.flatMap(([l]) => l.account ?? []);
+	const read = groups.flat().find((l) => l.read);
+	// The time is that of the run's start, so use during the run counts as after the reading.
+	if (read) state.agyReading = { source, at: nowMs, account: read.account, accounts };
+	return groups;
 }
 
 /**
@@ -1291,11 +1288,12 @@ async function pollLimits(state, nowMs) {
 						if (stored && provider === 'codex') polled.push({ ...stored, percent: w.percent });
 						seen.push(`${w.window} ${Math.round(w.percent)}%`);
 					}
-					if (login.read) rememberAgyReading(state, groups, account, windows, nowMs);
 					log(`polled ${provider} usage${label}: ${seen.join(', ') || 'no windows in use'}`);
 					error = undefined;
 					break;
 				} catch (err) {
+					// An answer that could not be used is no reading either.
+					if (login.read) delete state.agyReading;
 					error ??= err;
 				}
 			}

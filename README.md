@@ -465,12 +465,12 @@ from the logs only and carry no account.
 
 Starting `agy` costs more than the rest of a run, so its last reading is kept while Antigravity is
 idle. `agy` runs again as soon as a conversation was written or a refusal was logged on this machine
-since that reading (or in the five minutes before it), when the reading differed from the one before
-it, when a login for another account appears, after a failed attempt, after `--reset`, and in any
-case when the reading is more than two and a half hours old. So it runs every hour while you use
-Antigravity and until two readings agree, and every third hour (8 times a day) when nothing happens.
-Use of the same account on another machine is therefore seen up to three hours late, instead of one,
-when it starts after a quiet spell; from then on `agy` runs every hour until the numbers stand still.
+since that reading (or in the five minutes before it), when one of the account's windows resets
+within 70 minutes, when a login for another account appears, after a failed attempt, after `--reset`,
+and in any case when the reading is more than two and a half hours old. So it runs every hour while
+you use Antigravity and every third hour (8 times a day) when nothing happens. Every window still
+gets its last reading in its last hour. Use of the same account on another machine is seen up to
+three hours late instead of one, so a window filled there can get a later time for reaching 100%.
 
 Each reading is a peak for the same window record the logs feed. Windows are named `five_hour` and
 `seven_day`, plus one `seven_day_<model>` per model-specific weekly (`seven_day_fable`,
