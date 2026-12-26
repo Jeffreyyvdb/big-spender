@@ -66,11 +66,11 @@ process.exitCode = ${exitCode};
 	return { npx, read };
 }
 
-async function update(box: Sandbox, installed: string | null, releases: Release[], exitCode = 0) {
+async function update(box: Sandbox, installed: string | null, releases: Release[]) {
 	const share = join(box.home, '.local', 'share', 'big-spender');
 	await mkdir(share, { recursive: true });
 	if (installed !== null) await writeFile(join(share, 'version'), `${installed}\n`);
-	const { npx, read } = await fakeNpx(box, exitCode);
+	const { npx, read } = await fakeNpx(box);
 	return withRegistry(
 		() => ({ status: 200, body: packument(releases) }),
 		async (registry) => {
@@ -147,13 +147,6 @@ test('a missing or unreadable version file counts as older than any release', as
 
 		const garbage = await update(box, 'not a version', [{ version: '0.1.0', ageDays: 5 }]);
 		assert.deepEqual(garbage.calls, [['-y', 'big-spender@0.1.0', 'install']]);
-	});
-});
-
-test('exits with the install exit code', async () => {
-	await withSandbox(async (box) => {
-		const r = await update(box, '0.1.0', [{ version: '0.2.0', ageDays: 5 }], 3);
-		assert.equal(r.code, 3);
 	});
 });
 

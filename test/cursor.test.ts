@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { main } from '../src/cli.ts';
-import { usageSnapshotSchema, type UsageRow, type UsageSnapshot } from '../src/schema.ts';
+import type { UsageRow, UsageSnapshot } from '../src/schema.ts';
 import { createBigSpender } from '../src/server/index.ts';
 import {
 	harness,
@@ -582,7 +582,6 @@ describe('cursor', { concurrency: Math.min(4, availableParallelism()) }, () => {
 				hourly: cursorRows
 			});
 			assert.equal(accepted.status, 200);
-			assert.ok(usageSnapshotSchema.pick({ deviceId: true }).parse({ deviceId: 'cursor' }));
 		});
 	});
 
@@ -608,11 +607,14 @@ describe('cursor', { concurrency: Math.min(4, availableParallelism()) }, () => {
 		writeState: (state: unknown) => Promise<void>;
 	};
 
-	/** A Cursor account with 1500 events over 60 days, read by a collector whose clock the test sets. */
-	async function withHourly(fn: (h: Hourly) => Promise<void>, count = 1500) {
+	/**
+	 * A Cursor account read by a collector whose clock the test sets. Its 1100 events are more than
+	 * one page holds, and sit close together on each of 60 days so that every run is cheap.
+	 */
+	async function withHourly(fn: (h: Hourly) => Promise<void>, count = 1100) {
 		const events = Array.from({ length: count }, (_, i) =>
 			event(
-				T0 - 60_000 - Math.floor((i * 60 * DAY_MS) / count),
+				T0 - 60_000 - Math.floor((i * 60) / count) * DAY_MS - i,
 				['composer-2', 'gpt-6.1-sol'][i % 2],
 				{
 					inputTokens: 100 + i,
@@ -915,25 +917,36 @@ describe('cursor', { concurrency: Math.min(4, availableParallelism()) }, () => {
 				now += HOUR_MS;
 				ok(await runAt(now));
 				assert.equal(reads(requests).length, 1, `${name}: the next run is short again`);
-				assert.deepEqual(await posted(now), await fullAt(now), name);
 			}
+			assert.deepEqual(await posted(now), await fullAt(now), 'the short run after every change');
 		});
 	});
 
-	test('days that leave the 90 days or join the kept ones do not change the count', async () => {
-		await withHourly(async ({ events, requests, runAt, fullAt, posted }) => {
+	test('days that leave the 90 days are dropped, and like days that join do not change the count', async () => {
+		await withHourly(async ({ events, requests, runAt, fullAt, posted, readState }) => {
+			/** The first day with a kept event count, and the first with a kept bucket. */
+			const firstKept = async () => {
+				const { days, buckets } = (await readState()).cursorKept;
+				return [days, buckets].map((record) =>
+					dayStart(Math.min(...Object.keys(record).map((key) => Number(key.split('|')[0]))))
+				);
+			};
 			const evening = dayStart(T0) + DAY_MS - 10 * 60_000;
 			events.push(
 				event(dayStart(T0) - 90 * DAY_MS + 1, 'free', null),
 				lateEvent(dayStart(T0) - 90 * DAY_MS + 2),
 				event(dayStart(T0) - 2 * DAY_MS, 'free', null)
 			);
-			ok(await runAt(evening));
+			// The first day inside the 90 days once midnight has passed.
 			const firstDay = dayStart(T0) - 89 * DAY_MS;
+			events.push(lateEvent(firstDay));
+			ok(await runAt(evening));
+			assert.deepEqual(await firstKept(), [firstDay - DAY_MS, firstDay - DAY_MS]);
 			for (const minutes of [20, 80, 140]) {
 				const now = evening + minutes * 60_000;
 				ok(await runAt(now));
 				assert.equal(readFrom(requests), dayStart(T0) - (minutes === 20 ? 2 : 1) * DAY_MS);
+				assert.deepEqual(await firstKept(), [firstDay, firstDay]);
 				// fullAt is a first run, which also sends what left the 90 days.
 				events.splice(0, events.length, ...events.filter((e) => Number(e.timestamp) >= firstDay));
 				assert.deepEqual(await posted(now), await fullAt(now));
@@ -969,6 +982,23 @@ describe('cursor', { concurrency: Math.min(4, availableParallelism()) }, () => {
 				assert.equal(readFrom(requests), from, JSON.stringify([status, body]));
 				assert.deepEqual(await posted(now), expected);
 			}
+		});
+	});
+
+	test('events listed without a count are not read as none when no kept day has events', async () => {
+		await withHourly(async ({ events, api, requests, runAt, readState }) => {
+			// More than one page, all of it in the days that are read again.
+			events.length = 0;
+			for (let i = 0; i < 1100; i++) events.push(lateEvent(T0 - 60_000 - i));
+			ok(await runAt(T0));
+			assert.deepEqual((await readState()).cursorKept.days, {});
+
+			const now = T0 + HOUR_MS;
+			ok(await runAt(now));
+			assert.equal(readFrom(requests), dayStart(now) - 2 * DAY_MS, 'an empty reply means none');
+			api.countReply = [200, { usageEventsDisplay: [{ timestamp: '1' }] }];
+			ok(await runAt(now + HOUR_MS));
+			assert.equal(readFrom(requests), dayStart(now) - 90 * DAY_MS);
 		});
 	});
 

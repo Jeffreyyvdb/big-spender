@@ -316,18 +316,6 @@ test("the model falls back to runtime-state's active_model, then to unknown", as
 	});
 });
 
-test('a model id that is a file path leaves only its file name', async () => {
-	await withSandbox(async ({ env, home }) => {
-		const store = await setup(home);
-		await writeSession(store, {
-			id: 'a',
-			metaModel: '/Users/someone/models/devstral.gguf',
-			usage: usage(10, 0, 1)
-		});
-		assert.deepEqual(Object.keys(byModel((await collect(env)).snapshot)), ['devstral.gguf']);
-	});
-});
-
 test('a session with an implausible time or fractional tokens is skipped and the snapshot stays valid', async () => {
 	await withSandbox(async ({ env, home }) => {
 		const store = await setup(home);

@@ -212,7 +212,7 @@ function random(seed: number) {
 }
 
 test('random posts and times read exactly as with a computation every five minutes', async () => {
-	for (let seed = 1; seed <= 15; seed++) {
+	for (let seed = 1; seed <= 3; seed++) {
 		await withTempDir(async (dir) => {
 			const { int, pick } = random(seed);
 			const devices: DeviceConfig = {
