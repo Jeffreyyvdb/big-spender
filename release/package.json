@@ -3,7 +3,7 @@
 	"private": true,
 	"description": "What the release workflow needs. Kept out of the root install, which it made four times slower.",
 	"devDependencies": {
-		"@semantic-release/commit-analyzer": "^13.0.1",
+		"@semantic-release/commit-analyzer": "^14.0.0",
 		"@semantic-release/github": "^12.0.11",
 		"@semantic-release/npm": "^13.2.0",
 		"@semantic-release/release-notes-generator": "^14.1.1",
